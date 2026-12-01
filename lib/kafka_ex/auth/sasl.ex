@@ -12,6 +12,7 @@ defmodule KafkaEx.Auth.SASL do
 
   The `authenticate/2` function is called by `NetworkClient` immediately
   after socket creation when auth configuration is present.
+
   `authenticate_with_api_versions/3` is the same exchange but also hands back
   the ApiVersions the broker reported, so the client does not have to ask for
   them a second time on the same socket.
@@ -123,8 +124,7 @@ defmodule KafkaEx.Auth.SASL do
     end
   end
 
-  # A parse failure is not fatal (the exchange falls back to v0), but it must
-  # not be mistaken for a broker that supports nothing.
+  # A parse failure is not fatal (the exchange falls back to v0), but it is not "no support".
   defp negotiated_api_versions(api_versions) when is_map(api_versions), do: api_versions
   defp negotiated_api_versions({:error, _reason}), do: %{}
 
@@ -136,9 +136,7 @@ defmodule KafkaEx.Auth.SASL do
     req = CodecBinary.api_versions_request(corr, 0)
 
     case send_and_receive(socket, req, deadline) do
-      # Parsing errors keep falling back to the v0 protocol versions (the
-      # broker may not implement ApiVersions); only a transport failure
-      # (timeout, closed socket) aborts the exchange.
+      # Only a transport failure aborts the exchange; a parse error falls back to the v0 versions.
       {:ok, resp} -> {:ok, CodecBinary.parse_api_versions_response(resp, corr)}
       {:error, _} = error -> error
     end
@@ -187,9 +185,7 @@ defmodule KafkaEx.Auth.SASL do
     :erlang.unique_integer([:positive, :monotonic]) &&& @max_corr
   end
 
-  # Absolute deadline in monotonic milliseconds, so the budget is shared by all
-  # round trips of the exchange.
-
+  # Absolute deadline in monotonic milliseconds, shared by all round trips of the exchange.
   defp deadline(:infinity), do: :infinity
 
   defp deadline(timeout) when is_integer(timeout) and timeout >= 0 do

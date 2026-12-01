@@ -1,6 +1,5 @@
 defmodule KafkaEx.Auth.TokenCacheTest do
-  # NOT async: the cache is a global ETS table and some tests mutate the global
-  # :kafka_ex env (:auth_timeout, :oauth_token_cache).
+  # NOT async: global ETS table, and some tests mutate :auth_timeout/:oauth_token_cache.
   use ExUnit.Case, async: false
 
   alias KafkaEx.Auth.Config
@@ -83,9 +82,7 @@ defmodule KafkaEx.Auth.TokenCacheTest do
 
       assert {:error, :idp_unavailable} = Task.await(filler, 2_000)
 
-      # Each waiter reports the failure it was waiting for instead of calling the
-      # provider again: with a stalled identity provider the brokers would
-      # otherwise spend one `:auth_timeout` each, one after the other.
+      # The waiters report the failure instead of calling the provider again, one after the other.
       assert Enum.map(waiters, &Task.await(&1, 2_000)) ==
                List.duplicate({:error, :idp_unavailable}, 3)
 
@@ -109,8 +106,7 @@ defmodule KafkaEx.Auth.TokenCacheTest do
 
       assert {:ok, "cluster-token"} = TokenCache.fetch(config, provider(config))
 
-      # NetworkClient adds the target broker before authenticating; that must not
-      # fork the cache entry.
+      # The per-broker options NetworkClient adds must not fork the cache entry.
       other_broker = %{
         config
         | mechanism_opts: Map.merge(config.mechanism_opts, %{broker_host: "broker-2", broker_port: 9093})
@@ -184,14 +180,12 @@ defmodule KafkaEx.Auth.TokenCacheTest do
       send(filler_pid, :release)
       assert {:ok, "slow-token"} = Task.await(filler, 2_000)
 
-      # The filler still published its token, so the next caller is served from
-      # the cache.
+      # The filler still published its token, so the next caller is served from the cache.
       assert {:ok, "slow-token"} = TokenCache.fetch(config, provider(config))
     end
 
     test "recovers when the process filling the cache is killed" do
-      # A killed filler cannot release its marker; without the owner liveness
-      # check the next caller would wait out its whole deadline.
+      # A killed filler cannot release its marker; the owner liveness check recovers from it.
       Application.put_env(:kafka_ex, :auth_timeout, 5_000)
       test_pid = self()
       calls = counter()
@@ -275,8 +269,7 @@ defmodule KafkaEx.Auth.TokenCacheTest do
 
       assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider(config))
 
-      # A second broker rejects the token that was revoked a moment ago, after a
-      # third connection has already cached its replacement.
+      # A second broker rejects the revoked token after a replacement is already cached.
       assert :ok = TokenCache.invalidate_token(config, "revoked-token")
 
       assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider(config))
@@ -309,8 +302,7 @@ defmodule KafkaEx.Auth.TokenCacheTest do
 
       assert {:ok, "digest-token"} = TokenCache.fetch(config, provider(config))
 
-      # The table is readable from every process in the VM: whatever it holds
-      # must not be a credential, and the token is the only payload in it.
+      # The table is readable from every process, so no credential may appear in it.
       dumped = :ets.tab2list(TokenCache) |> :erlang.term_to_binary()
       assert dumped =~ "digest-token"
       refute dumped =~ "super-secret-client-secret"

@@ -22,36 +22,20 @@ defmodule KafkaEx.Auth.TokenCache do
 
   ## Behaviour
 
-    * An entry is dropped `expires_in_ms` after it was fetched, minus a safety
-      skew — 10% of the lifetime, capped at 30s — so a token that is about to
-      expire is never put on the wire.
-    * Concurrent callers that miss the cache wait for the in-flight fetch
-      instead of calling the provider themselves, so N connections cost one
-      identity-provider round trip. The wait is bounded by
-      `KafkaEx.Config.auth_timeout/0` (`{:error, :timeout}` when it runs out).
-    * A failing fetch is reported to the callers that were waiting on it
-      instead of each of them calling the provider in turn, so a stalled
-      identity provider costs one `:auth_timeout` rather than one per broker.
-    * A cached token is dropped when a broker rejects the exchange
-      (`{:auth_failed, ...}`), so a revoked token costs one failed connect
-      instead of staying poisoned until it expires. Only the token that was
-      rejected is dropped: when a second broker rejects the same revoked token
-      after another connection already cached a fresh one, that fresh token
-      survives.
+    * Cached for `expires_in_ms` minus a 10% skew (at most 30 s): a stale token is never sent.
+    * Concurrent misses share one provider call, bounded by `auth_timeout` (`{:error, :timeout}`).
+    * A failed fill reports its error to the callers waiting on it, not one call each.
+    * A broker rejection drops the token it used, so a revoked token costs one connect.
+    * Only the rejected token is dropped; a replacement cached meanwhile serves the retries.
+    * Configs for the same provider share an entry; per-broker options are not part of the key.
+    * The key is a SHA-256 digest of the config: credentials in `mechanism_opts` are never stored.
     * Caching can be turned off with `config :kafka_ex, oauth_token_cache: false`.
-    * Configs that describe the same provider share an entry: the per-broker
-      `:broker_host`/`:broker_port` options that `NetworkClient` adds before
-      connecting are not part of the cache key.
-    * The table is keyed by a SHA-256 digest of the config rather than by the
-      config itself. `mechanism_opts` carries the client's credentials, and ETS
-      tables are readable from any process and show up in tooling and crash
-      reports, so the config — and therefore any secret it holds — never
-      appears in a key (SEC-DAT-1.00). The values are only tokens and expiry
-      markers.
 
   The cache lives in the process started lazily under `KafkaEx.Supervisor`, so
   it is only available while the `:kafka_ex` application is running; without it
   (or when ETS is gone) `fetch/2` simply calls the provider.
+
+  The table holds tokens and expiry markers only, keyed by digests (SEC-DAT-1.00).
   """
 
   use GenServer
@@ -62,30 +46,23 @@ defmodule KafkaEx.Auth.TokenCache do
 
   @table __MODULE__
 
-  # A token is not used for the last 10% of its lifetime (capped at 30s), so
-  # clock skew between us and the broker cannot make us present a stale token.
+  # A token is not used for the last 10% of its lifetime (capped at 30s) to absorb clock skew.
   @skew_ratio 10
   @max_skew_ms 30_000
 
   # How often a waiter re-checks the cache while another process fills it.
   @poll_interval_ms 10
 
-  # How long a provider that did not timestamp its token is remembered as
-  # "not cacheable", so later callers do not queue behind each other for a
-  # token that will not be cached anyway.
+  # How long an untimestamped provider is remembered, so callers do not queue behind it.
   @no_cache_ttl_ms 5_000
 
-  # Fallback expiry for an in-flight marker, used when `:auth_timeout` is
-  # `:infinity` and therefore cannot bound it.
+  # Marker expiry when `:auth_timeout` is `:infinity` and cannot bound a fill.
   @default_lock_ttl_ms 60_000
 
-  # How long past `:auth_timeout` a fill may still hold its marker before other
-  # callers assume it died and take over.
+  # Slack past `:auth_timeout` before a fill's marker counts as abandoned.
   @stale_lock_grace_ms 5_000
 
-  # How long the outcome of a failed fill is shared with the callers that were
-  # waiting on it. Long enough for every waiter to see it (they poll every
-  # `@poll_interval_ms`), short enough that it never outlives the wait.
+  # How long a failed fill's error is shared with the callers that waited for it.
   @failure_share_ms 1_000
 
   @type provider_result ::
@@ -122,15 +99,9 @@ defmodule KafkaEx.Auth.TokenCache do
   @doc """
   Drops the cached token if it is the one the broker rejected.
 
-  Called by the mechanism on a failed SASL exchange: a broker-side rejection is
-  the one failure a fresh token may fix, and keeping the rejected token cached
-  would make every reconnect fail until it expires.
-
-  The token the caller used is compared with the cached one first. A revoked
-  token is rejected by every broker at once, so the second rejection often
-  arrives after another connection has already fetched a replacement; deleting
-  unconditionally would throw that fresh token away and cost another
-  identity-provider round trip (and possibly another failed connect).
+  A rejection is the one auth failure a fresh token can fix, and only the token
+  this connection presented may be dropped: the first broker to reject a revoked
+  token may already have been overtaken by a connection that cached a new one.
   """
   @spec invalidate_token(Config.t(), String.t()) :: :ok
   def invalidate_token(%Config{mechanism: :oauthbearer} = config, rejected_token)
@@ -154,9 +125,7 @@ defmodule KafkaEx.Auth.TokenCache do
 
   @impl true
   def init(_opts) do
-    # The table is public so readers hit it directly and fills coordinate
-    # through the lock entries instead of going through this process; every key
-    # is a digest (see `key/1`), so it holds no configuration and no secret.
+    # Public so readers hit it directly; keys are digests, so no config or secret is stored.
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true, write_concurrency: true])
     {:ok, nil}
   rescue
@@ -175,8 +144,7 @@ defmodule KafkaEx.Auth.TokenCache do
 
   defp fill(config, provider, deadline) do
     cond do
-      # No table (application not started, or the owner just died): behave
-      # exactly like the cache-less client.
+      # No table (app not started, or the owner died): behave like a cache-less client.
       not table?() ->
         normalize(provider.())
 
@@ -191,9 +159,7 @@ defmodule KafkaEx.Auth.TokenCache do
         end
 
       no_cache_recently?(config) ->
-        # The last fill produced a token the provider did not timestamp, so
-        # there is nothing to wait for. Calling the provider keeps a burst of
-        # connections concurrent instead of serialising them behind the lock.
+        # Nothing to wait for, so keep the callers concurrent instead of queuing them.
         normalize(provider.())
 
       true ->
@@ -215,8 +181,7 @@ defmodule KafkaEx.Auth.TokenCache do
 
       lock_held?(config) ->
         if abandoned_lock?(config) do
-          # The filler died. Its marker would otherwise block every later
-          # fill, so drop it and take over.
+          # The filler died: drop its marker, which would otherwise block every fill.
           safe_delete({:lock, key(config)})
           fill(config, provider, deadline)
         else
@@ -224,9 +189,7 @@ defmodule KafkaEx.Auth.TokenCache do
         end
 
       true ->
-        # No fill is in progress: either the one we waited for failed, in
-        # which case its error is the answer, or it ended without publishing
-        # anything and we try ourselves.
+        # Either the fill we waited for failed, or it ended without publishing a token.
         case shared_failure(config) do
           nil -> fill(config, provider, deadline)
           error -> error
@@ -248,9 +211,7 @@ defmodule KafkaEx.Auth.TokenCache do
   defp store(config, result) do
     case result do
       {:ok, token, expires_in_ms} when is_integer(expires_in_ms) and expires_in_ms > 0 ->
-        # `cache_ttl/1` is at least 1ms for every lifetime this clause lets
-        # through (the 10% skew is a floor division), so a token is either
-        # cached or refused — never cached for no time at all.
+        # `cache_ttl/1` is at least 1 ms for any lifetime accepted here, so this always caches.
         safe_insert({key(config), token, now_ms() + cache_ttl(expires_in_ms)})
         safe_delete({:no_cache, key(config)})
         {:ok, token}
@@ -301,16 +262,7 @@ defmodule KafkaEx.Auth.TokenCache do
     end
   end
 
-  # `NetworkClient` enriches the config with the target broker before
-  # authenticating, so the key must not depend on it: every broker of a cluster
-  # authenticates with the same provider and must share the token.
-  #
-  # The digest also keeps the config itself out of the table: `mechanism_opts`
-  # holds the client's credentials (a SASL secret, or a closure that resolves
-  # one), and the table is readable from every process in the VM and included
-  # in tooling that inspects ETS (SEC-DAT-1.00). SHA-256 rather than
-  # `:erlang.phash2/1` because a collision would hand one cluster's token to
-  # another.
+  # SHA-256 of the config, per-broker options dropped: no credential ever reaches the table.
   defp key(%Config{} = config) do
     opts = Map.drop(config.mechanism_opts || %{}, [:broker_host, :broker_port])
     :crypto.hash(:sha256, :erlang.term_to_binary(%{config | mechanism_opts: opts}))
@@ -318,9 +270,7 @@ defmodule KafkaEx.Auth.TokenCache do
 
   # ---------- Single-flight lock ----------
 
-  # The lock is a table entry rather than a process: the filler owns it for the
-  # duration of its provider call, and a waiter treats it as abandoned when the
-  # owner is gone or the entry is older than a fill may take.
+  # The lock is a table entry: the filler owns it while its provider call runs.
   defp acquire(config) do
     :ets.insert_new(@table, {{:lock, key(config)}, lock_expiry(), self()})
   rescue
@@ -338,9 +288,7 @@ defmodule KafkaEx.Auth.TokenCache do
     end
   end
 
-  # A fill is bounded by the same deadline as the SASL exchange it belongs to,
-  # plus a grace period so a waiter hitting its own deadline first reports
-  # `{:error, :timeout}` instead of racing a lock that is only *just* stale.
+  # A fill may take as long as its SASL exchange, plus slack so it never races a waiter.
   defp lock_expiry do
     case KafkaEx.Config.auth_timeout() do
       :infinity -> now_ms() + @default_lock_ttl_ms
@@ -364,12 +312,7 @@ defmodule KafkaEx.Auth.TokenCache do
 
   # ---------- Shared failures ----------
 
-  # A failed fill is published for a short while so the connections that were
-  # waiting on it report the same error instead of calling the provider one
-  # after the other (with a stalled identity provider their deadlines would
-  # otherwise add up to N x `:auth_timeout`). A caller that starts a fill of its
-  # own clears the marker first, so a fresh attempt is never skipped because of
-  # an older failure.
+  # A failed fill is shared briefly, so its waiters report the same error instead of retrying.
   defp share_failure(config, {:error, _reason} = error) do
     safe_insert({{:failure, key(config)}, error, now_ms() + @failure_share_ms})
     error
@@ -416,9 +359,7 @@ defmodule KafkaEx.Auth.TokenCache do
     ArgumentError -> true
   end
 
-  # The cache is optional: the owner is started on first use, and callers fall
-  # back to the provider when no owner can be started (e.g. the library is used
-  # without its application running).
+  # The cache is optional: with no owner running, callers fall back to the provider.
   defp ensure_started do
     if table?() do
       true
@@ -432,10 +373,7 @@ defmodule KafkaEx.Auth.TokenCache do
 
   defp start_owner do
     with :error <- start_under_application_supervisor() do
-      # `KafkaEx.Supervisor` is not running (custom supervision tree, shutting
-      # down, or a test that stopped it). The cache is a pure optimisation, so
-      # run it unlinked rather than make authentication depend on it; should it
-      # die, the next fetch starts a new one.
+      # No application supervisor (custom tree or shutdown), so run unlinked; the cache is optional.
       start_unlinked()
     end
   end
@@ -481,10 +419,7 @@ defmodule KafkaEx.Auth.TokenCache do
   defp wait_interval(:infinity), do: @poll_interval_ms
   defp wait_interval(left), do: min(left, @poll_interval_ms)
 
-  # Monotonic on purpose: an expiry must not move when the wall clock is
-  # adjusted (an NTP step forward would drop every token, a step back would keep
-  # an expired one). The table never outlives the VM, so durations measured on
-  # this clock are valid for every comparison here.
+  # Monotonic: a wall-clock step must not drop every token or keep an expired one.
   defp now_ms, do: System.monotonic_time(:millisecond)
 
   # A provider may answer with a lifetime; callers only ever want the token.

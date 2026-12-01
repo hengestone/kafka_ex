@@ -250,8 +250,7 @@ defmodule KafkaEx.Auth.SASL.OAuthBearerTest do
       assert :ok = TokenCache.invalidate(config)
       assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider)
 
-      # A broker that rejected the revoked token only now must not discard the
-      # replacement: the next connect is served from the cache.
+      # A broker rejecting the revoked token only now must not discard the replacement.
       assert :ok = TokenCache.invalidate_token(config, "revoked-token")
       assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider)
       assert :counters.get(counter, 1) == 2

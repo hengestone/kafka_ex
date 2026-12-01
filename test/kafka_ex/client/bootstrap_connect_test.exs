@@ -1,11 +1,5 @@
 defmodule KafkaEx.Client.BootstrapConnectTest do
-  # NOT async: mutates the global :kafka_ex env (:auth_timeout) and starts
-  # clients that own real sockets.
-  #
-  # These tests talk to hand-rolled "brokers" over real TCP instead of a Kafka
-  # cluster: they only exercise the connection bootstrap — how many sockets are
-  # opened and in what order the very first requests go out — so a listener that
-  # answers ApiVersions/SaslHandshake/SaslAuthenticate/Metadata is enough.
+  # NOT async: mutates :auth_timeout and owns real sockets; fake TCP brokers, no cluster.
   use ExUnit.Case, async: false
 
   @moduletag :capture_log
@@ -43,9 +37,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
 
       assert requests_by_connection != %{}
 
-      # SASL asks for ApiVersions because it needs the limits to pick the
-      # handshake/authenticate versions; the client reuses that answer, so no
-      # connection may send ApiVersions twice.
+      # SASL needs ApiVersions for its versions and the client reuses the answer, so no repeat.
       for {_connection, api_keys} <- requests_by_connection do
         assert Enum.count(api_keys, &(&1 == @api_versions_key)) == 1,
                "ApiVersions was negotiated more than once on one connection: #{inspect(api_keys)}"
@@ -62,17 +54,14 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
 
     test "opens the bootstrap sockets concurrently" do
       Application.put_env(:kafka_ex, :auth_timeout, 300)
-      # `check_brokers_sockets!/1` sleeps for this long before giving up; keep it
-      # out of the measurement (the deadline is what is being timed).
+      # `check_brokers_sockets!/1` sleeps this long before giving up; keep it out of the timing.
       Application.put_env(:kafka_ex, :sleep_for_reconnect, 0)
 
       stalled_ports = for offset <- [0, 10, 20], do: start_stalled_broker(get_free_port(3220 + offset))
 
       {elapsed_us, result} = :timer.tc(fn -> start_client(Enum.map(stalled_ports, &{"localhost", &1})) end)
 
-      # Every broker is stalled, so init fails either way; what matters is the
-      # time: connecting them one after the other would need at least
-      # 3 x 300ms of SASL deadline.
+      # All brokers are stalled, so init fails anyway; only the wall-clock time matters here.
       assert {:error, _reason} = result
       assert elapsed_us < 600_000, "bootstrap took #{elapsed_us} us, i.e. the connects were serialised"
     end
@@ -94,11 +83,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
     test "closes the sockets it already opened when a connect crashes" do
       Application.put_env(:kafka_ex, :auth_timeout, 2_000)
 
-      # The slow broker answers its SASL handshake late, so the fast one has
-      # surely handed its socket to `init/1` by the time the other connect
-      # raises. A task linked to `init/1` would kill it before the failure could
-      # be handled; that socket would then only be closed as a side effect of
-      # the port owner dying.
+      # The slow broker answers late, so the fast one has already handed its socket to init.
       fast_port = get_free_port(3280)
       start_sasl_broker(fast_port, self())
       slow_port = get_free_port(3290)
@@ -108,8 +93,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
 
       calls = :counters.new(1, [:atomics])
 
-      # No lifetime, so nothing is cached and every connection calls the
-      # provider: the fast connection gets the token, the slow one raises.
+      # No lifetime, so nothing is cached and every connection calls the provider.
       provider = fn ->
         :counters.add(calls, 1, 1)
 
@@ -127,8 +111,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
       assert {:error, {%RuntimeError{message: "identity provider exploded"}, _stacktrace}} =
                GenServer.start(Client, [[uris: uris, use_ssl: false, auth: config, consumer_group: "kafka_ex"], nil])
 
-      # The surviving connection was closed deliberately, with the reason a
-      # failed bootstrap reports, instead of being left to the runtime.
+      # The surviving connection was closed deliberately, as a failed bootstrap reports.
       assert_receive {:connection_closed, %{reason: :init_error, port: ^fast_port}}, 1_000
     end
   end
@@ -140,8 +123,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
   end
 
   defp start_client(uris) do
-    # `GenServer.start/2` rather than `Client.start_link/2`: one test expects
-    # init to fail, and a linked crash would take the test process with it.
+    # `GenServer.start/2`, not `start_link/2`: one test expects init to fail.
     GenServer.start(Client, [[uris: uris, use_ssl: false, auth: oauthbearer_config(), consumer_group: "kafka_ex"], nil])
   end
 
@@ -162,12 +144,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
     end
   end
 
-  # A broker that speaks just enough of the protocol to get a client through
-  # init: SASL (OAUTHBEARER over plaintext) and a Metadata answer that points
-  # back at itself, so no second connection is needed.
-  #
-  # `:handshake_delay_ms` holds the SASL handshake answer back, which is how a
-  # test can keep one connection busy while another one fails.
+  # Just enough protocol for init: SASL plus self-pointing Metadata; :handshake_delay_ms lingers.
   defp start_sasl_broker(port, test_pid, opts \\ []) do
     {:ok, listener} = :gen_tcp.listen(port, [:binary, {:active, false}, {:reuseaddr, true}, {:packet, 4}])
     delay_ms = Keyword.get(opts, :handshake_delay_ms, 0)
@@ -227,8 +204,7 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
   defp delay(@handshake_key, delay_ms) when delay_ms > 0, do: Process.sleep(delay_ms)
   defp delay(_api_key, _delay_ms), do: :ok
 
-  # Connection closes are only reported through telemetry, which is how a test
-  # can tell a deliberate close from the runtime closing a dead process' ports.
+  # Closes are only reported through telemetry, which tells a deliberate close from a runtime one.
   defp record_connection_closes do
     test_pid = self()
 
