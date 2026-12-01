@@ -937,8 +937,6 @@ defmodule KafkaEx.Consumer.GenConsumer do
 
     case consumer_module.init(topic, partition, extra_consumer_args) do
       {:ok, consumer_state} ->
-        {client, owns_client} = resolve_client(opts, group_name, topic)
-
         default_fetch_options = [
           auto_commit: false
         ]
@@ -953,8 +951,6 @@ defmodule KafkaEx.Consumer.GenConsumer do
           commit_interval: commit_interval,
           commit_threshold: commit_threshold,
           auto_offset_reset: auto_offset_reset,
-          client: client,
-          owns_client: owns_client,
           group: group_name,
           topic: topic,
           partition: partition,
@@ -967,16 +963,31 @@ defmodule KafkaEx.Consumer.GenConsumer do
           group_manager_pid: group_manager_pid
         }
 
-        Process.flag(:trap_exit, true)
-
-        {:ok, state, 0}
+        # The supervisor runs each child's init in turn, so connecting here would serialize every start.
+        {:ok, state, {:continue, {:start_client, opts}}}
 
       {:stop, reason} ->
         {:stop, reason}
     end
   end
 
-  # Returns {client, owns_client?} — false for a caller-supplied (shared) :client.
+  def handle_continue({:start_client, opts}, %State{} = state) do
+    case resolve_client(opts, state.group, state.topic) do
+      {:ok, client, owns_client} ->
+        Process.flag(:trap_exit, true)
+        {:noreply, %State{state | client: client, owns_client: owns_client}, 0}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Unable to start the client for #{state.topic}/#{state.partition} (#{state.group}): #{inspect(reason)}"
+        )
+
+        # Not a :shutdown reason: the group manager restarts abnormal exits with a backoff.
+        {:stop, {:client_start_failed, reason}, state}
+    end
+  end
+
+  # A caller-supplied (shared) :client is not owned, so it is never stopped here.
   defp resolve_client(opts, group_name, topic) do
     case Keyword.get(opts, :client) do
       nil ->
@@ -991,11 +1002,18 @@ defmodule KafkaEx.Consumer.GenConsumer do
           initial_topics: [topic]
         ]
 
-        {:ok, client} = Client.start_link(client_opts, :no_name)
-        {client, true}
+        start_owned_client(client_opts)
 
       client ->
-        {client, false}
+        {:ok, client, false}
+    end
+  end
+
+  # Client.init raises when the brokers cannot be reached; start_link then returns an error.
+  defp start_owned_client(client_opts) do
+    case Client.start_link(client_opts, :no_name) do
+      {:ok, client} -> {:ok, client, true}
+      {:error, reason} -> {:error, reason}
     end
   end
 

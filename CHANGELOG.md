@@ -30,6 +30,15 @@
 
 ### Fixed
 
+* **Partition consumers start their clients in parallel.** A `GenConsumer` that starts its own
+  client (no `:client` option) connected to the brokers in `init/1`. `GenConsumer.Supervisor` runs
+  each child's start in turn, so a group member that received N partitions waited for N client
+  starts one after another (connect, TLS, SASL, ApiVersions, metadata), even though the group
+  manager asks for up to 16 starts at once. The consumer now starts its client in
+  `handle_continue/2`, so `start_partition/3` returns at once and the clients connect
+  concurrently. A client that cannot start now stops the consumer with
+  `{:client_start_failed, reason}` after it has started, which the group manager restarts with a
+  backoff; before, `start_partition/3` returned the error.
 * **A KIP-848 consumer no longer waits for the owner's push after a stale startup OffsetFetch.**
   When the broker rejected the first committed-offset fetch with `:stale_member_epoch`, the
   consumer waited for `update_membership/3`, which the owner sends only after its whole assign
