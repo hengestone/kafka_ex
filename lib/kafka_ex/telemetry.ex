@@ -86,6 +86,9 @@ defmodule KafkaEx.Telemetry do
     inside the `[:kafka_ex, :auth]` span
     * Measurements: `%{system_time: integer()}`
     * Metadata: `%{mechanism: "OAUTHBEARER"}`
+    * A token served by `KafkaEx.Auth.TokenCache` is not a provider call and emits no event,
+      so a burst of connections that shares one token produces one span, not one per
+      connection.
 
   * `[:kafka_ex, :auth, :token, :stop]` - Emitted when the `token_provider` returns
     * Measurements: `%{duration: integer()}`

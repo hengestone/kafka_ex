@@ -101,6 +101,37 @@ defmodule KafkaEx.ConfigTest do
     end
   end
 
+  describe "oauth_token_cache?/0" do
+    setup do
+      on_exit(fn ->
+        Application.delete_env(:kafka_ex, :oauth_token_cache)
+        Application.delete_env(:kafka_ex, :request_timeout)
+      end)
+
+      :ok
+    end
+
+    test "defaults to true" do
+      Application.delete_env(:kafka_ex, :oauth_token_cache)
+
+      assert Config.oauth_token_cache?() == true
+    end
+
+    test "can be turned off" do
+      Application.put_env(:kafka_ex, :oauth_token_cache, false)
+
+      assert Config.oauth_token_cache?() == false
+    end
+
+    test "rejects a value that is not a boolean" do
+      Application.put_env(:kafka_ex, :oauth_token_cache, "false")
+
+      assert_raise ArgumentError, ~r/:oauth_token_cache must be a boolean/, fn ->
+        Config.oauth_token_cache?()
+      end
+    end
+  end
+
   describe "warn_deprecated_timeout_config/0" do
     import ExUnit.CaptureLog
 

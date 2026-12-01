@@ -211,6 +211,28 @@ defmodule KafkaEx.Config do
   end
 
   @doc """
+  Whether OAUTHBEARER tokens may be cached and shared between connections.
+
+  Only providers that return a lifetime (`{:ok, token, expires_in_ms}`) are
+  cacheable in the first place; this switch disables the cache for all of them
+  (each connection then calls the provider itself). See
+  `KafkaEx.Auth.TokenCache`.
+
+  Defaults to `true`.
+  """
+  @spec oauth_token_cache?() :: boolean()
+  def oauth_token_cache? do
+    case Application.get_env(:kafka_ex, :oauth_token_cache, true) do
+      enabled when is_boolean(enabled) ->
+        enabled
+
+      other ->
+        raise ArgumentError,
+              ":oauth_token_cache must be a boolean, got: #{inspect(other)}"
+    end
+  end
+
+  @doc """
   Emits a one-time deprecation warning at client boot when the legacy
   `:sync_timeout` key is set without the new `:request_timeout`.
 

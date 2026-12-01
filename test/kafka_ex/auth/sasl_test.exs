@@ -53,6 +53,25 @@ defmodule KafkaEx.Auth.SASLTest do
     end
   end
 
+  describe "authenticate_with_api_versions/3" do
+    test "returns the ApiVersions the broker advertised" do
+      port = get_free_port(3170)
+      start_broker(port, :accept)
+
+      # The fake broker advertises handshake v0, authenticate v0-v1 and itself.
+      assert {:ok, %{18 => {0, 0}, 17 => {0, 0}, 36 => {0, 1}}} =
+               SASL.authenticate_with_api_versions(connect(port), plain_config(), 2_000)
+    end
+
+    test "returns the error instead of versions when the exchange fails" do
+      port = get_free_port(3180)
+      start_broker(port, :reject)
+
+      assert {:error, {:auth_failed, :sasl_authentication_failed}} ==
+               SASL.authenticate_with_api_versions(connect(port), plain_config(), 2_000)
+    end
+  end
+
   describe "authenticate/2 deadline" do
     test "times out instead of blocking forever when the broker never answers" do
       port = get_free_port(3140)

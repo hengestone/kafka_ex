@@ -13,6 +13,7 @@ defmodule KafkaEx.Client do
 
   alias KafkaEx.Config
   alias KafkaEx.Network.NetworkClient
+  alias KafkaEx.Network.Socket
   alias KafkaEx.Telemetry
 
   alias KafkaEx.Client.Error
@@ -111,17 +112,7 @@ defmodule KafkaEx.Client do
     # One-time deprecation notice for the legacy :sync_timeout key (→ :request_timeout).
     :ok = Config.warn_deprecated_timeout_config()
 
-    brokers =
-      state.bootstrap_uris
-      |> Enum.with_index()
-      |> Enum.into(%{}, fn {{host, port}, ix} ->
-        {ix + 1,
-         %Broker{
-           host: host,
-           port: port,
-           socket: NetworkClient.create_socket(host, port, state.ssl_options, state.use_ssl, state.auth)
-         }}
-      end)
+    {brokers, sasl_api_versions} = connect_brokers(state)
 
     state = %{state | cluster_metadata: %ClusterMetadata{brokers: brokers}}
 
@@ -129,37 +120,9 @@ defmodule KafkaEx.Client do
     try do
       check_brokers_sockets!(brokers)
 
-      # ApiVersions negotiation with retry (issue #433)
-      {ok_or_err, api_versions_or_error, state} = get_api_versions_with_retry(state)
-
-      case {ok_or_err, api_versions_or_error} do
-        {:error, :parse_error} ->
-          sleep_for_reconnect()
-
-          raise "ApiVersions negotiation failed: unable to parse broker response after #{@api_versions_max_retries} retries. " <>
-                  "This may indicate network issues, broker instability, or protocol incompatibility."
-
-        {:error, :no_broker} ->
-          sleep_for_reconnect()
-
-          raise "ApiVersions negotiation failed: no broker available. " <>
-                  "Check that brokers are reachable at the configured addresses."
-
-        {:error, reason} ->
-          sleep_for_reconnect()
-
-          raise "ApiVersions negotiation failed: #{inspect(reason)}. " <>
-                  "Check broker connectivity and network configuration."
-
-        {:ok, api_versions} ->
-          api_versions
-      end
-
-      api_versions = api_versions_or_error
+      state = negotiate_api_versions!(state, sasl_api_versions)
 
       initial_topics = Keyword.get(args, :initial_topics, [])
-
-      state = State.ingest_api_versions(state, api_versions)
 
       state =
         try do
@@ -179,6 +142,138 @@ defmodule KafkaEx.Client do
         # Close all sockets before re-raising to prevent resource leak
         close_all_sockets(state)
         reraise e, __STACKTRACE__
+    end
+  end
+
+  # Bootstrap connections are opened concurrently. Each one costs a TCP/TLS
+  # handshake (`:connect_timeout`) plus the SASL exchange (`:auth_timeout`), so
+  # connecting them one after the other made the client's start-up latency the
+  # *sum* of its brokers' — a three-broker cluster behind a stalled IdP took
+  # ~3 x (connect + auth) before `init/1` gave up. Nothing is sent over these
+  # sockets until they are all open, so the only observable difference is the
+  # wall-clock time; a per-broker failure is still reported exactly as before.
+  #
+  # Returns the broker map (keyed by node id, in configured order) and the
+  # ApiVersions the first successful SASL exchange negotiated (`nil` when there
+  # is no SASL, or when the answer could not be parsed).
+  defp connect_brokers(state) do
+    uris = Enum.with_index(state.bootstrap_uris)
+    owner = self()
+
+    results =
+      uris
+      |> Task.async_stream(
+        fn {{host, port}, _ix} -> open_broker(state, host, port, owner) end,
+        max_concurrency: max(length(uris), 1),
+        ordered: true,
+        timeout: connect_deadline(),
+        on_timeout: :kill_task
+      )
+      |> Enum.to_list()
+
+    uris
+    |> Enum.zip(results)
+    |> Enum.reduce({%{}, nil}, fn
+      {{{_host, _port}, ix}, {:ok, {%Broker{} = broker, api_versions}}}, {brokers, acc} ->
+        {Map.put(brokers, ix + 1, broker), acc || non_empty_api_versions(api_versions)}
+
+      {{{_host, _port}, _ix}, {:exit, {exception, stacktrace}}}, {_brokers, _acc} when is_exception(exception) ->
+        # Sockets opened by the other tasks are owned by this process now, so
+        # they have to be closed explicitly before init crashes.
+        Enum.each(results, fn
+          {:ok, {%Broker{} = broker, _api_versions}} ->
+            NetworkClient.close_socket(broker, broker.socket, :init_error)
+
+          _other ->
+            :ok
+        end)
+
+        :erlang.raise(:error, exception, stacktrace)
+
+      {{{host, port}, ix}, {:exit, reason}}, {brokers, acc} ->
+        Logger.warning("Gave up connecting to #{inspect(host)}:#{port}: #{inspect(reason)}")
+        {Map.put(brokers, ix + 1, %Broker{host: host, port: port}), acc}
+    end)
+  end
+
+  defp open_broker(state, host, port, owner) do
+    {socket, info} = NetworkClient.create_socket_with_info(host, port, state.ssl_options, state.use_ssl, state.auth)
+
+    broker = %Broker{host: host, port: port, socket: hand_over_socket(socket, owner, host, port)}
+    {broker, Map.get(info, :api_versions)}
+  end
+
+  # A socket belongs to the process that opened it and is closed when that
+  # process exits, so this Task has to hand it over before it returns. The swap
+  # happens in passive mode: that is what `:gen_tcp`/`:ssl` document, and it
+  # keeps a message that arrives mid-handover out of the dying task's mailbox.
+  defp hand_over_socket(nil, _owner, _host, _port), do: nil
+
+  defp hand_over_socket(socket, owner, host, port) do
+    with :ok <- Socket.setopts(socket, [{:active, false}]),
+         :ok <- Socket.controlling_process(socket, owner),
+         :ok <- Socket.setopts(socket, [:binary, {:packet, 4}, {:active, true}]) do
+      socket
+    else
+      {:error, reason} ->
+        Logger.warning("Could not take over the socket to #{inspect(host)}:#{port}: #{inspect(reason)}")
+        NetworkClient.close_socket(%{host: host, port: port}, socket, :init_error)
+        nil
+    end
+  end
+
+  # A connect attempt costs at most `:connect_timeout` (TCP/TLS) plus
+  # `:auth_timeout` (SASL); the extra second is scheduling slack.
+  defp connect_deadline do
+    with connect_timeout when is_integer(connect_timeout) <- Config.connect_timeout(),
+         auth_timeout when is_integer(auth_timeout) <- Config.auth_timeout() do
+      connect_timeout + auth_timeout + 1_000
+    else
+      # `:infinity` (or a value that is not a timeout): let the attempt bound
+      # itself rather than cutting it short.
+      _other -> :infinity
+    end
+  end
+
+  defp non_empty_api_versions(api_versions) when is_map(api_versions) and map_size(api_versions) > 0,
+    do: api_versions
+
+  defp non_empty_api_versions(_api_versions), do: nil
+
+  # ApiVersions is normally negotiated by asking the first available broker for
+  # it. An authenticated connection has already asked: SASL needs the limits to
+  # pick its handshake/authenticate versions. Reuse that answer instead of
+  # paying a second round trip — and a second retry budget — on every connect.
+  defp negotiate_api_versions!(state, api_versions) when is_map(api_versions) and map_size(api_versions) > 0 do
+    Logger.debug("Reusing the ApiVersions negotiated during SASL authentication")
+    State.ingest_api_versions(state, api_versions)
+  end
+
+  defp negotiate_api_versions!(state, _sasl_api_versions) do
+    # ApiVersions negotiation with retry (issue #433)
+    {ok_or_err, api_versions_or_error, state} = get_api_versions_with_retry(state)
+
+    case {ok_or_err, api_versions_or_error} do
+      {:error, :parse_error} ->
+        sleep_for_reconnect()
+
+        raise "ApiVersions negotiation failed: unable to parse broker response after #{@api_versions_max_retries} retries. " <>
+                "This may indicate network issues, broker instability, or protocol incompatibility."
+
+      {:error, :no_broker} ->
+        sleep_for_reconnect()
+
+        raise "ApiVersions negotiation failed: no broker available. " <>
+                "Check that brokers are reachable at the configured addresses."
+
+      {:error, reason} ->
+        sleep_for_reconnect()
+
+        raise "ApiVersions negotiation failed: #{inspect(reason)}. " <>
+                "Check broker connectivity and network configuration."
+
+      {:ok, _api_versions} ->
+        State.ingest_api_versions(state, api_versions_or_error)
     end
   end
 

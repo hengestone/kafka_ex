@@ -91,6 +91,21 @@ defmodule KafkaEx.Network.Socket do
   def open?(%KafkaEx.Network.Socket{} = socket), do: !is_nil(info(socket))
 
   @doc """
+  Transfers ownership of the socket to another process.
+
+  A TCP/SSL socket is owned by the process that created it and is closed when
+  that process exits, so a socket opened inside a short-lived `Task` has to be
+  handed over before the task finishes (see the parallel bootstrap connect in
+  `KafkaEx.Client.init/1`).
+  """
+  @spec controlling_process(KafkaEx.Network.Socket.t(), pid()) :: :ok | {:error, any}
+  def controlling_process(%KafkaEx.Network.Socket{ssl: true} = socket, pid),
+    do: :ssl.controlling_process(socket.socket, pid)
+
+  def controlling_process(%KafkaEx.Network.Socket{} = socket, pid),
+    do: :gen_tcp.controlling_process(socket.socket, pid)
+
+  @doc """
   Returns the information about the socket.
 
   For more information, see `Port.info`

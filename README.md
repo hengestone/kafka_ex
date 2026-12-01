@@ -627,6 +627,10 @@ config :kafka_ex,
   }
 ```
 
+The provider returns `{:ok, token}` or `{:ok, token, expires_in_ms}`; the
+three-element form lets kafka_ex cache and share the token between connections
+(see [AUTH.md](AUTH.md#token-provider-requirements)).
+
 ### AWS MSK IAM
 
 AWS IAM authentication for Amazon Managed Streaming for Kafka (MSK).

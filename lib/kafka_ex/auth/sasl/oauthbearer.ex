@@ -16,10 +16,16 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
 
   The `token_provider` is a 0-arity function returning:
   - `{:ok, token}` - JWT token string
+  - `{:ok, token, expires_in_ms}` - JWT token string and how long it stays
+    valid, in milliseconds
   - `{:error, reason}` - failure
 
-  The provider is called on each new connection and is responsible for
-  caching and refreshing tokens.
+  The provider is called on each new connection. A provider that reports a
+  lifetime lets `KafkaEx.Auth.TokenCache` reuse the token across connections, so
+  a burst of connections costs one identity-provider round trip; see
+  `KafkaEx.Auth.TokenCache` for the caching rules (safety skew, single flight,
+  invalidation on rejection) and how to turn it off. Providers that return the
+  two-element `{:ok, token}` keep the old behaviour: one call per connection.
 
   ## Rejected Tokens
 
@@ -34,6 +40,7 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
   @behaviour KafkaEx.Auth.Mechanism
 
   alias KafkaEx.Auth.Config
+  alias KafkaEx.Auth.TokenCache
   alias KafkaEx.Telemetry
 
   @kvsep <<0x01>>
@@ -42,8 +49,8 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
   def mechanism_name(_config), do: "OAUTHBEARER"
 
   @impl true
-  def authenticate(%Config{mechanism_opts: opts}, send_fun) do
-    with {:ok, token} <- fetch_token(opts) do
+  def authenticate(%Config{mechanism_opts: opts} = config, send_fun) do
+    with {:ok, token} <- fetch_token(config) do
       case send_fun.(build_initial_response(token, opts)) do
         {:ok, challenge} when challenge in [nil, ""] -> :ok
         {:ok, challenge} -> reject_error_challenge(send_fun, challenge)
@@ -59,18 +66,28 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
     {:error, {:auth_failed, :token_rejected, challenge}}
   end
 
-  defp fetch_token(%{token_provider: provider}) when is_function(provider, 0) do
+  # The provider is called through the token cache: the client connects to every
+  # bootstrap broker concurrently, so without it a burst of connections asks the
+  # identity provider once per connection. The span covers real provider calls
+  # only — a cache hit emits no `[:kafka_ex, :auth, :token]` events.
+  defp fetch_token(%Config{mechanism_opts: %{token_provider: provider}} = config) when is_function(provider, 0) do
+    TokenCache.fetch(config, fn -> spanned_provider_call(provider) end)
+  end
+
+  defp fetch_token(%Config{}), do: {:error, :missing_token_provider}
+
+  defp spanned_provider_call(provider) do
     Telemetry.span([:kafka_ex, :auth, :token], %{mechanism: "OAUTHBEARER"}, fn ->
       {call_provider(provider), %{mechanism: "OAUTHBEARER"}}
     end)
   end
 
-  defp fetch_token(_), do: {:error, :missing_token_provider}
-
   defp call_provider(provider) do
     case provider.() do
       {:ok, token} when is_binary(token) and byte_size(token) > 0 -> {:ok, token}
+      {:ok, token, expires_in_ms} when is_binary(token) and byte_size(token) > 0 -> {:ok, token, expires_in_ms}
       {:ok, _} -> {:error, :invalid_token}
+      {:ok, _, _} -> {:error, :invalid_token}
       {:error, _} = err -> err
     end
   end

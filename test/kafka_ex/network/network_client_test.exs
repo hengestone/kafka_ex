@@ -51,6 +51,35 @@ defmodule KafkaEx.Network.NetworkClientTest do
     end
   end
 
+  describe "create_socket_with_info/3" do
+    setup do
+      port = get_free_port(3050)
+      pid = KafkaEx.TestSupport.Server.start(port)
+
+      on_exit(fn ->
+        Process.exit(pid, :normal)
+      end)
+
+      {:ok, [port: port]}
+    end
+
+    test "returns the socket and what the negotiation learned", %{port: port} do
+      {socket, info} = NetworkClient.create_socket_with_info("localhost", port, [], false)
+
+      assert %KafkaEx.Network.Socket{socket: socket_ref, ssl: false} = socket
+      assert socket_ref
+      # No SASL, so there are no ApiVersions to hand over.
+      assert info == %{success: true, api_versions: nil}
+    end
+
+    test "returns nil and the error when the connection fails" do
+      port = get_free_port(3050)
+
+      assert {nil, %{success: false, error: _reason}} =
+               NetworkClient.create_socket_with_info("localhost", port, [], true)
+    end
+  end
+
   describe "send_sync_request/3" do
     test "returns {:error, :not_connected} when broker socket is nil" do
       broker = %{socket: nil, host: "localhost", port: 9092}

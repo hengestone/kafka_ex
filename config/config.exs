@@ -172,6 +172,17 @@ config :kafka_ex,
 # }
 #
 # Note: SASL/PLAIN requires SSL to be enabled for security
+#
+# Overall deadline (ms) for the SASL exchange on a new connection. Bounds
+# ApiVersions + SaslHandshake + every SaslAuthenticate round trip (and the time
+# an OAUTHBEARER token_provider spends). Defaults to :request_timeout.
+# auth_timeout: 15_000,
+#
+# Share OAUTHBEARER tokens between connections. Providers that return
+# {:ok, token, expires_in_ms} are cached (and fetched once for a burst of
+# connections); providers returning {:ok, token} are unaffected. Set to false to
+# disable the cache entirely.
+# oauth_token_cache: true,
 
 env_config = Path.expand("#{Mix.env()}.exs", __DIR__)
 

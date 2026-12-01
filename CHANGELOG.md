@@ -4,6 +4,17 @@
 
 ### Added
 
+* **OAUTHBEARER token cache.** A `token_provider` may now return
+  `{:ok, token, expires_in_ms}`; `KafkaEx.Auth.TokenCache` then keeps the token for
+  `expires_in_ms` minus a safety skew (10%, at most 30 s) and shares it between connections, so
+  a client with N brokers costs one identity-provider round trip instead of N, and reconnects
+  reuse the token while it is valid. A burst of concurrent misses is filled once (the others
+  wait, bounded by `:auth_timeout`, then `{:error, :timeout}`), and the cached token is dropped
+  when a broker rejects the exchange (`{:auth_failed, ...}`) so a revoked token costs one failed
+  connect instead of poisoning every reconnect. Providers that return `{:ok, token}` are not
+  cached (unchanged behaviour); `config :kafka_ex, oauth_token_cache: false` disables the cache.
+  The cache process is started lazily under `KafkaEx.Supervisor` and falls back to calling the
+  provider directly when the application is not running.
 * **Consumer start telemetry.** A `GenConsumer` that starts its own client emits the
   `[:kafka_ex, :consumer, :client_start]` span (`group_id`, `topic`, `partition`; the stop event
   has `result` and `error`). Each `GenConsumer` emits `[:kafka_ex, :consumer, :partition_ready]`
@@ -27,6 +38,23 @@
 
 ### Changed
 
+* **Bootstrap connections are opened concurrently.** `KafkaEx.Client.init/1` connected to its
+  bootstrap brokers one after the other, and each attempt costs a TCP/TLS handshake
+  (`:connect_timeout`) plus the SASL exchange (`:auth_timeout`), so start-up latency was the
+  *sum* of the brokers' — a three-broker cluster behind a stalled IdP blocked `start_link` for
+  ~3 x (connect + auth) before failing. They are now connected in parallel (bounded by
+  `:connect_timeout + :auth_timeout` plus a second of slack per attempt), and each socket is
+  handed over to the client process before its task exits. Nothing is sent over those sockets
+  before they are all open, so the only observable difference is the wall-clock time; per-broker
+  failures are reported exactly as before, and a broker is still usable if only some of them
+  answer.
+* **SASL negotiates ApiVersions once per connection.** The exchange has to ask the broker for its
+  ApiVersions (it picks the SaslHandshake/SaslAuthenticate versions from them) and the client
+  then asked a second time to seed its version table. `KafkaEx.Auth.SASL` now returns the parsed
+  answer (`authenticate_with_api_versions/3`; `authenticate/2,3` keep their `:ok | {:error, _}`
+  contract) via `NetworkClient.create_socket_with_info/5`, and `KafkaEx.Client.init/1` reuses it
+  instead of paying a second round trip — and a second retry budget — on every authenticated
+  connection. Unauthenticated clients negotiate exactly as before.
 * **The KIP-848 reconcile log names the partitions.** `reconciled epoch N: x revoked, y assigned,
   z owned` now ends with `(revoked: [topic:partition, ...], assigned: [...], owned: [...])`, so a
   gap in a partition's consumption can be traced to the member that held or received it. The

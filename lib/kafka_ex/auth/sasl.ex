@@ -12,6 +12,9 @@ defmodule KafkaEx.Auth.SASL do
 
   The `authenticate/2` function is called by `NetworkClient` immediately
   after socket creation when auth configuration is present.
+  `authenticate_with_api_versions/3` is the same exchange but also hands back
+  the ApiVersions the broker reported, so the client does not have to ask for
+  them a second time on the same socket.
 
   ## Timeouts
 
@@ -78,6 +81,29 @@ defmodule KafkaEx.Auth.SASL do
   """
   @spec authenticate(Socket.t(), Config.t(), timeout()) :: :ok | {:error, term()}
   def authenticate(socket, %Config{} = creds, timeout) do
+    case authenticate_with_api_versions(socket, creds, timeout) do
+      {:ok, _api_versions} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc """
+  Authenticates the socket and returns the ApiVersions the broker reported.
+
+  The exchange has to ask for the broker's ApiVersions anyway (it picks the
+  SaslHandshake/SaslAuthenticate versions from them), so the answer is returned
+  instead of being thrown away: `KafkaEx.Client` uses it as the client's
+  negotiation and saves one round trip per connection.
+
+  Returns `{:ok, api_versions}` with the `%{api_key => {min_version,
+  max_version}}` map the broker sent — an empty map when the response could not
+  be parsed, in which case the exchange falls back to v0 for every API and the
+  caller has to negotiate versions itself.
+
+  `timeout` (ms) bounds the complete exchange, as in `authenticate/3`.
+  """
+  @spec authenticate_with_api_versions(Socket.t(), Config.t(), timeout()) :: {:ok, map()} | {:error, term()}
+  def authenticate_with_api_versions(socket, %Config{} = creds, timeout \\ KafkaEx.Config.auth_timeout()) do
     deadline = deadline(timeout)
 
     with {:ok, mech_mod} <- get_mechanism_module(creds),
@@ -89,13 +115,18 @@ defmodule KafkaEx.Auth.SASL do
          :ok <-
            mech_mod.authenticate(creds, fn bytes -> send_authenticate(socket, bytes, auth_v, deadline) end) do
       Logger.debug("SASL authentication successful")
-      :ok
+      {:ok, negotiated_api_versions(api_versions)}
     else
       {:error, reason} = err ->
         Logger.error("SASL authentication failed: #{inspect(reason)}")
         err
     end
   end
+
+  # A parse failure is not fatal (the exchange falls back to v0), but it must
+  # not be mistaken for a broker that supports nothing.
+  defp negotiated_api_versions(api_versions) when is_map(api_versions), do: api_versions
+  defp negotiated_api_versions({:error, _reason}), do: %{}
 
   # -------- Internals --------
 

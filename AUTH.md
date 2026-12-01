@@ -67,8 +67,9 @@ old unbounded behaviour.
 
 The deadline is wall-clock, so it also covers the time your `token_provider`
 spends: for OAUTHBEARER the provider is invoked in the middle of the exchange.
-Keep the timeout above your worst-case IdP latency, or make the provider cache
-the token (see [Token Provider Requirements](#token-provider-requirements)).
+Keep the timeout above your worst-case IdP latency, or have the provider report
+the token lifetime so `KafkaEx.Auth.TokenCache` can reuse it (see
+[Token Provider Requirements](#token-provider-requirements)).
 
 ### Docker Compose Setup
 
@@ -180,34 +181,35 @@ The `:sasl` map is validated when the config is loaded
 
 The `token_provider` must be a **0-arity function** that returns:
 - `{:ok, token}` - where `token` is a non-empty binary string (typically a JWT)
+- `{:ok, token, expires_in_ms}` - the same, plus how long the token stays valid
+  in milliseconds
 - `{:error, reason}` - on failure
 
-**Important:** The token provider is called **once per connection**, not cached by the library. Implement your own caching if needed:
+**Caching.** Providers that report a lifetime have their token cached and shared
+by `KafkaEx.Auth.TokenCache`, so connecting to N brokers costs **one**
+identity-provider round trip instead of N (the client opens its bootstrap
+connections concurrently) and reconnects reuse the token while it is valid. The
+cache:
+
+- drops an entry `expires_in_ms` before it actually expires (10% of the
+  lifetime, at most 30 seconds),
+- lets one caller fetch while the others wait (bounded by
+  `KafkaEx.Config.auth_timeout/0`, then `{:error, :timeout}`),
+- drops the token when a broker rejects it (`{:auth_failed, ...}`), so a revoked
+  token costs one failed connect rather than poisoning every reconnect,
+- can be turned off with `config :kafka_ex, oauth_token_cache: false`.
+
+Providers that return the two-element `{:ok, token}` keep the old behaviour: the
+token is **not** cached, and the provider is called once per connection — in
+that case implement your own caching:
 
 ```elixir
 defmodule MyOAuth do
-  use Agent
-
-  def start_link(_) do
-    Agent.start_link(fn -> %{token: nil, expires: 0} end, name: __MODULE__)
-  end
-
   def get_token() do
-    now = System.os_time(:second)
-
-    case Agent.get(__MODULE__, & &1) do
-      %{token: token, expires: exp} when exp > now and token != nil ->
-        {:ok, token}
-
-      _ ->
-        # Fetch new token from OAuth provider
-        with {:ok, token} <- fetch_from_oauth_server(),
-             {:ok, expires_in} <- parse_expiry(token) do
-          Agent.update(__MODULE__, fn _ ->
-            %{token: token, expires: now + expires_in - 60}  # 60s buffer
-          end)
-          {:ok, token}
-        end
+    # Return the lifetime and let kafka_ex do the caching.
+    with {:ok, token} <- fetch_from_oauth_server(),
+         {:ok, expires_in_s} <- parse_expiry(token) do
+      {:ok, token, expires_in_s * 1000}
     end
   end
 
@@ -240,9 +242,10 @@ the client crashes" — the actual flow is:
    state and continuing.
 3. **Next request to that broker triggers reconnect.** Reconnect
    runs the full socket setup: TCP → TLS → SASL handshake → SASL
-   authenticate. Your `token_provider` is **called again** and the
-   fresh token is used. If `token_provider` returns a valid
-   unexpired JWT, the reconnect succeeds transparently.
+   authenticate. The token is taken from `KafkaEx.Auth.TokenCache`
+   when the provider reports a lifetime (otherwise `token_provider`
+   is **called again**) and the result is used. If it returns a
+   valid unexpired JWT, the reconnect succeeds transparently.
 4. **In-flight operations.** Requests that were queued on the
    closed socket fail with `:closed`. These are classified as
    transient errors (`KafkaEx.Support.Retry.transient_error?/1`)
@@ -253,9 +256,10 @@ the client crashes" — the actual flow is:
 
 - **Preferred:** make your `token_provider` robust — always return
   a currently-valid token on each call (cache with a safety buffer
-  before expiry; refetch from the auth server on miss). The
-  `token_provider` is called on every reconnect, so as long as the
-  function itself returns a fresh token, re-auth works.
+  before expiry; refetch from the auth server on miss), or report the
+  token lifetime so the built-in cache only hands out valid tokens.
+  As long as the provider (or cache) yields a fresh token, re-auth
+  works.
 - **Expected disruption window:** during the reconnect, the in-flight
   requests blocked on that broker see a burst of transient errors.
   Consumer groups may see brief heartbeat or commit timeouts that
