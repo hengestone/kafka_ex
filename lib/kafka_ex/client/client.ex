@@ -160,16 +160,7 @@ defmodule KafkaEx.Client do
     uris = Enum.with_index(state.bootstrap_uris)
     owner = self()
 
-    results =
-      uris
-      |> Task.async_stream(
-        fn {{host, port}, _ix} -> open_broker(state, host, port, owner) end,
-        max_concurrency: max(length(uris), 1),
-        ordered: true,
-        timeout: connect_deadline(),
-        on_timeout: :kill_task
-      )
-      |> Enum.to_list()
+    results = async_connect(uris, state, owner)
 
     uris
     |> Enum.zip(results)
@@ -194,6 +185,35 @@ defmodule KafkaEx.Client do
         Logger.warning("Gave up connecting to #{inspect(host)}:#{port}: #{inspect(reason)}")
         {Map.put(brokers, ix + 1, %Broker{host: host, port: port}), acc}
     end)
+  end
+
+  # The connects run under a supervisor of their own instead of being linked to
+  # `init/1`: a linked task that raises would kill this process before the
+  # `{:exit, {exception, stacktrace}}` clause above could run, leaving the
+  # sockets the other tasks already handed over to be closed only as a side
+  # effect of the port owner dying. Through the supervisor a crashed connect is
+  # a value (`{:exit, ...}`) that `connect_brokers/1` handles, and the timeout
+  # kill (`on_timeout: :kill_task`) arrives the same way.
+  defp async_connect(uris, state, owner) do
+    {:ok, supervisor} = Task.Supervisor.start_link()
+
+    try do
+      # The tasks are `:temporary` children, so the stream drains the whole list
+      # and this only cleans up the supervisor, whether or not a connect failed.
+      Enum.to_list(
+        Task.Supervisor.async_stream_nolink(
+          supervisor,
+          uris,
+          fn {{host, port}, _ix} -> open_broker(state, host, port, owner) end,
+          max_concurrency: max(length(uris), 1),
+          ordered: true,
+          timeout: connect_deadline(),
+          on_timeout: :kill_task
+        )
+      )
+    after
+      Supervisor.stop(supervisor, :normal)
+    end
   end
 
   defp open_broker(state, host, port, owner) do

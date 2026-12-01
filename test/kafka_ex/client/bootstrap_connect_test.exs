@@ -90,6 +90,47 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
 
       stop_client(client)
     end
+
+    test "closes the sockets it already opened when a connect crashes" do
+      Application.put_env(:kafka_ex, :auth_timeout, 2_000)
+
+      # The slow broker answers its SASL handshake late, so the fast one has
+      # surely handed its socket to `init/1` by the time the other connect
+      # raises. A task linked to `init/1` would kill it before the failure could
+      # be handled; that socket would then only be closed as a side effect of
+      # the port owner dying.
+      fast_port = get_free_port(3280)
+      start_sasl_broker(fast_port, self())
+      slow_port = get_free_port(3290)
+      start_sasl_broker(slow_port, self(), handshake_delay_ms: 300)
+
+      record_connection_closes()
+
+      calls = :counters.new(1, [:atomics])
+
+      # No lifetime, so nothing is cached and every connection calls the
+      # provider: the fast connection gets the token, the slow one raises.
+      provider = fn ->
+        :counters.add(calls, 1, 1)
+
+        if :counters.get(calls, 1) == 1 do
+          {:ok, "bootstrap-token"}
+        else
+          raise "identity provider exploded"
+        end
+      end
+
+      config = Config.new(%{mechanism: :oauthbearer, mechanism_opts: %{token_provider: provider}})
+
+      uris = [{"localhost", fast_port}, {"localhost", slow_port}]
+
+      assert {:error, {%RuntimeError{message: "identity provider exploded"}, _stacktrace}} =
+               GenServer.start(Client, [[uris: uris, use_ssl: false, auth: config, consumer_group: "kafka_ex"], nil])
+
+      # The surviving connection was closed deliberately, with the reason a
+      # failed bootstrap reports, instead of being left to the runtime.
+      assert_receive {:connection_closed, %{reason: :init_error, port: ^fast_port}}, 1_000
+    end
   end
 
   # ---- helpers ----
@@ -124,10 +165,14 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
   # A broker that speaks just enough of the protocol to get a client through
   # init: SASL (OAUTHBEARER over plaintext) and a Metadata answer that points
   # back at itself, so no second connection is needed.
-  defp start_sasl_broker(port, test_pid) do
+  #
+  # `:handshake_delay_ms` holds the SASL handshake answer back, which is how a
+  # test can keep one connection busy while another one fails.
+  defp start_sasl_broker(port, test_pid, opts \\ []) do
     {:ok, listener} = :gen_tcp.listen(port, [:binary, {:active, false}, {:reuseaddr, true}, {:packet, 4}])
+    delay_ms = Keyword.get(opts, :handshake_delay_ms, 0)
 
-    acceptor = spawn(fn -> accept(listener, port, test_pid) end)
+    acceptor = spawn(fn -> accept(listener, port, test_pid, delay_ms) end)
     on_exit(fn -> stop_listener(acceptor, listener) end)
 
     port
@@ -148,11 +193,11 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
     :gen_tcp.close(listener)
   end
 
-  defp accept(listener, port, test_pid) do
+  defp accept(listener, port, test_pid, delay_ms) do
     case :gen_tcp.accept(listener) do
       {:ok, conn} ->
-        spawn(fn -> serve(conn, port, test_pid) end)
-        accept(listener, port, test_pid)
+        spawn(fn -> serve(conn, port, test_pid, delay_ms) end)
+        accept(listener, port, test_pid, delay_ms)
 
       {:error, _reason} ->
         :ok
@@ -166,16 +211,35 @@ defmodule KafkaEx.Client.BootstrapConnectTest do
     end
   end
 
-  defp serve(conn, port, test_pid) do
+  defp serve(conn, port, test_pid, delay_ms) do
     case :gen_tcp.recv(conn, 0, 5_000) do
       {:ok, <<api_key::16, _api_version::16, corr::32, _rest::binary>>} ->
         send(test_pid, {:request, conn, api_key})
+        delay(api_key, delay_ms)
         :ok = :gen_tcp.send(conn, respond(api_key, corr, port))
-        serve(conn, port, test_pid)
+        serve(conn, port, test_pid, delay_ms)
 
       _closed ->
         :ok
     end
+  end
+
+  defp delay(@handshake_key, delay_ms) when delay_ms > 0, do: Process.sleep(delay_ms)
+  defp delay(_api_key, _delay_ms), do: :ok
+
+  # Connection closes are only reported through telemetry, which is how a test
+  # can tell a deliberate close from the runtime closing a dead process' ports.
+  defp record_connection_closes do
+    test_pid = self()
+
+    :telemetry.attach(
+      "bootstrap-connect-test",
+      [:kafka_ex, :connection, :close],
+      fn _event, _measurements, metadata, _config -> send(test_pid, {:connection_closed, metadata}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach("bootstrap-connect-test") end)
   end
 
   # ApiVersions v0: advertise the four APIs this broker implements.

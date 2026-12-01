@@ -8,7 +8,6 @@ defmodule KafkaEx.Network.NetworkClient do
   alias KafkaEx.Auth.Config, as: AuthConfig
   alias KafkaEx.Auth.SASL
   alias KafkaEx.Auth.SASL.VersionSupport
-  alias KafkaEx.Auth.TokenCache
   alias KafkaEx.Network.Socket
   alias KafkaEx.Telemetry
 
@@ -64,8 +63,9 @@ defmodule KafkaEx.Network.NetworkClient do
 
       {:error, reason} ->
         close_socket(%{host: host, port: port}, socket, :auth_error)
-        # A rejected token stays rejected: drop it so the retry can fetch a new one.
-        TokenCache.invalidate_on_rejection(auth_opts, reason)
+        # The mechanism drops the token it presented when the broker rejects it
+        # (`KafkaEx.Auth.TokenCache.invalidate_token/2`), so the retry can fetch
+        # a new one without discarding a token another connection just fetched.
         Logger.error("SASL authentication failed for #{inspect_broker(host, port)}}: #{inspect(reason)}")
         {nil, %{success: false, error: reason}}
     end

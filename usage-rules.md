@@ -256,8 +256,10 @@ config :kafka_ex,
 - Must return `{:ok, token}`, `{:ok, token, expires_in_ms}` or `{:error, reason}`
 - Token must be non-empty binary string
 - The three-element form is cached and shared by `KafkaEx.Auth.TokenCache`
-  (single flight, safety skew, dropped on `{:auth_failed, ...}`); the
-  two-element form is called once per connection, so cache it yourself
+  (single flight, safety skew, a failed fetch shared with the waiters, and the
+  rejected token — and only that token — dropped on `{:auth_failed, ...}`);
+  entries are keyed by a digest of the config, never by the config itself;
+  the two-element form is called once per connection, so cache it yourself
 - `config :kafka_ex, oauth_token_cache: false` disables the cache
 
 ### AWS MSK IAM

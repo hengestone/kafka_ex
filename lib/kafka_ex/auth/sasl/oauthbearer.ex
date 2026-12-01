@@ -33,8 +33,10 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
   JSON message such as `{"status":"invalid_token"}`, in a response without an
   error code. The client acknowledges it with `%x01` and the broker then fails
   the exchange. `authenticate/2` returns
-  `{:error, {:auth_failed, :token_rejected, challenge}}` in that case, so the
-  caller can drop the token and fetch a new one.
+  `{:error, {:auth_failed, :token_rejected, challenge}}` in that case, and the
+  token this connection used is dropped from `KafkaEx.Auth.TokenCache` — only
+  that token, so a replacement another connection fetched in the meantime is
+  kept.
   """
 
   @behaviour KafkaEx.Auth.Mechanism
@@ -51,11 +53,14 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
   @impl true
   def authenticate(%Config{mechanism_opts: opts} = config, send_fun) do
     with {:ok, token} <- fetch_token(config) do
-      case send_fun.(build_initial_response(token, opts)) do
-        {:ok, challenge} when challenge in [nil, ""] -> :ok
-        {:ok, challenge} -> reject_error_challenge(send_fun, challenge)
-        {:error, _} = err -> err
-      end
+      result =
+        case send_fun.(build_initial_response(token, opts)) do
+          {:ok, challenge} when challenge in [nil, ""] -> :ok
+          {:ok, challenge} -> reject_error_challenge(send_fun, challenge)
+          {:error, _} = err -> err
+        end
+
+      drop_rejected_token(result, config, token)
     end
   end
 
@@ -65,6 +70,25 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
     _ = send_fun.(@kvsep)
     {:error, {:auth_failed, :token_rejected, challenge}}
   end
+
+  # A broker-side rejection is the one failure a fresh token can fix, so the
+  # token this connection used is dropped from the cache. Only that token is
+  # dropped: every broker rejects the same revoked token at once, and the first
+  # connection to notice has usually already cached a replacement.
+  defp drop_rejected_token({:error, reason} = error, config, token) do
+    if auth_failed?(reason), do: TokenCache.invalidate_token(config, token)
+    error
+  end
+
+  defp drop_rejected_token(result, _config, _token), do: result
+
+  # `{:auth_failed, name}`, `{:auth_failed, name, message, session_ms}` and
+  # `{:auth_failed, :token_rejected, challenge}` are the shapes the codec and
+  # this module produce.
+  defp auth_failed?({:auth_failed, _name}), do: true
+  defp auth_failed?({:auth_failed, _name, _detail}), do: true
+  defp auth_failed?({:auth_failed, _name, _message, _session_ms}), do: true
+  defp auth_failed?(_reason), do: false
 
   # The provider is called through the token cache: the client connects to every
   # bootstrap broker concurrently, so without it a burst of connections asks the
