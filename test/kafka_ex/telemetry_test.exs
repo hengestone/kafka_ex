@@ -135,7 +135,7 @@ defmodule KafkaEx.TelemetryTest do
     test "returns only auth events" do
       events = Telemetry.auth_events()
 
-      assert length(events) == 3
+      assert length(events) == 6
 
       Enum.each(events, fn event ->
         assert Enum.at(event, 1) == :auth
@@ -148,6 +148,9 @@ defmodule KafkaEx.TelemetryTest do
       assert [:kafka_ex, :auth, :start] in events
       assert [:kafka_ex, :auth, :stop] in events
       assert [:kafka_ex, :auth, :exception] in events
+      assert [:kafka_ex, :auth, :token, :start] in events
+      assert [:kafka_ex, :auth, :token, :stop] in events
+      assert [:kafka_ex, :auth, :token, :exception] in events
     end
   end
 
@@ -182,8 +185,14 @@ defmodule KafkaEx.TelemetryTest do
       # 3 commit + 15 group (join, sync, heartbeat, leave, consumer_group_heartbeat x 3)
       # + 1 rebalance + 1 commit_failed + 1 offset_reset + 1 member_terminated
       # + 1 heartbeat_crash + 1 partition_unavailable + 5 KIP-848 member
-      # (member_joined, reconcile, member_fenced, member_left, partition_stopped) + 3 process = 32
-      assert length(events) == 32
+      # (member_joined, reconcile, member_fenced, member_left, partition_stopped) + 3 process
+      # + 3 client_start + 1 partition_ready = 36
+      assert length(events) == 36
+
+      assert [:kafka_ex, :consumer, :client_start, :start] in events
+      assert [:kafka_ex, :consumer, :client_start, :stop] in events
+      assert [:kafka_ex, :consumer, :client_start, :exception] in events
+      assert [:kafka_ex, :consumer, :partition_ready] in events
 
       # Commit events
       assert [:kafka_ex, :consumer, :commit, :start] in events
@@ -623,6 +632,27 @@ defmodule KafkaEx.TelemetryTest do
       assert metadata.reason == :heartbeat_timeout
 
       :telemetry.detach(ref)
+    end
+  end
+
+  describe "emit_partition_ready/4" do
+    test "emits partition ready event" do
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach(
+        "test-partition-ready-#{inspect(ref)}",
+        [:kafka_ex, :consumer, :partition_ready],
+        fn _event, measurements, metadata, _ -> send(test_pid, {:ready, measurements, metadata}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach("test-partition-ready-#{inspect(ref)}") end)
+
+      Telemetry.emit_partition_ready("g", "t", 3, %{duration: 10, client_start: 4, offset_fetch_attempts: 2})
+
+      assert_receive {:ready, %{duration: 10, client_start: 4, offset_fetch_attempts: 2},
+                      %{group_id: "g", topic: "t", partition: 3}}
     end
   end
 

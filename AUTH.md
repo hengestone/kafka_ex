@@ -48,6 +48,28 @@ opts = [
 {:ok, pid} = KafkaEx.create_worker(:my_worker, opts)
 ```
 
+### Auth Timeout
+
+Every new connection runs the SASL exchange (ApiVersions → SaslHandshake →
+SaslAuthenticate) before it is usable. That exchange is bounded by
+`:auth_timeout` (ms), which defaults to `:request_timeout` (15 s):
+
+```elixir
+config :kafka_ex, auth_timeout: 20_000
+```
+
+It is a single deadline for the *whole* exchange, not per round trip. When a
+broker accepts the TCP/TLS connection but never answers — a stalled
+STS/OAuth server, an auth proxy, a half-open connection — the exchange now
+fails with `{:error, :timeout}` instead of blocking forever; the socket is
+closed and the client reconnects/retries as usual. `:infinity` restores the
+old unbounded behaviour.
+
+The deadline is wall-clock, so it also covers the time your `token_provider`
+spends: for OAUTHBEARER the provider is invoked in the middle of the exchange.
+Keep the timeout above your worst-case IdP latency, or make the provider cache
+the token (see [Token Provider Requirements](#token-provider-requirements)).
+
 ### Docker Compose Setup
 
 The project includes Docker configurations for testing SASL authentication:
@@ -147,6 +169,12 @@ config :kafka_ex,
     }
   }
 ```
+
+The `:sasl` map is validated when the config is loaded
+(`KafkaEx.Auth.Config.from_env/0`): a `:oauthbearer` config without a
+`token_provider`, or an `:msk_iam` config without a `region`, raises
+`ArgumentError` at boot rather than silently connecting unauthenticated.
+`username`/`password` are not used by this mechanism.
 
 ### Token Provider Requirements
 

@@ -4,6 +4,12 @@
 
 ### Added
 
+* **Consumer start telemetry.** A `GenConsumer` that starts its own client emits the
+  `[:kafka_ex, :consumer, :client_start]` span (`group_id`, `topic`, `partition`; the stop event
+  has `result` and `error`). Each `GenConsumer` emits `[:kafka_ex, :consumer, :partition_ready]`
+  once, when its committed offset is loaded, with `duration` (from `init/1`), `client_start` and
+  `offset_fetch_attempts`. OAUTHBEARER emits the `[:kafka_ex, :auth, :token]` span around the
+  `token_provider` call. The token is never in the metadata.
 * **`:max_records` for `GenConsumer`** (Java's `max.poll.records`). With `max_records: n`, each
   `handle_message_set/2` call receives at most `n` records. The rest of a larger fetch is buffered
   in the consumer and handed out in later calls before the next fetch. Each call's
@@ -30,6 +36,25 @@
 
 ### Fixed
 
+* **A `:sasl` config for `:oauthbearer` or `:msk_iam` was silently ignored.** `KafkaEx.Auth.Config.from_env/0`
+  only built a config when `username` and `password` were binaries, but those two mechanisms deliberately
+  carry their credentials in `mechanism_opts` (`token_provider`, `region`). Configuring OAUTHBEARER or
+  MSK IAM through the `:sasl` application key — the way `AUTH.md` and `usage-rules.md` document it — therefore
+  loaded `auth: nil` and the client connected **unauthenticated**: no token was fetched, and against a
+  SASL-required listener the client only saw closed sockets and retried. `from_env/0` now validates the
+  config by mechanism: `:plain`/`:scram` still need a binary username/password (an incomplete pair keeps
+  returning `nil`), while `:oauthbearer`/`:msk_iam` are validated by `new/1` and raise `ArgumentError` at
+  boot when `mechanism_opts.token_provider` / `mechanism_opts.region` is missing.
+* **The SASL exchange had no timeout.** Every `Socket.recv` in `KafkaEx.Auth.SASL` used the default
+  `:infinity`, so a broker that accepted the TCP/TLS connection but never answered the SASL exchange
+  (stalled STS/OAuth server, auth proxy in front of the broker, half-open connection after a NAT/LB idle
+  timeout) blocked `NetworkClient.create_socket/5` forever — and with it `KafkaEx.Client.init/1`, which
+  holds the client GenServer, so `start_link` never returned and `Application.start` for the default worker
+  hung. `:connect_timeout` did not help: it only bounds `:gen_tcp.connect`/`:ssl.connect`. The exchange is
+  now bounded by the new `:auth_timeout` (ms, default `:request_timeout` = 15 s), a single deadline shared
+  by ApiVersions, SaslHandshake and every SaslAuthenticate round trip; on expiry it returns
+  `{:error, :timeout}`, which the client already classifies as transient, so the socket is closed and the
+  normal reconnect/retry path takes over. `:infinity` restores the old behaviour.
 * **Partition consumers start their clients in parallel.** A `GenConsumer` that starts its own
   client (no `:client` option) connected to the brokers in `init/1`. `GenConsumer.Supervisor` runs
   each child's start in turn, so a group member that received N partitions waited for N client

@@ -151,7 +151,11 @@ config :kafka_ex,
 
   # Per-attempt request timeout, in milliseconds (default 15_000).
   # Was `:sync_timeout` (now a deprecated alias, removed in 2.0).
-  request_timeout: 10_000
+  request_timeout: 10_000,
+
+  # Overall deadline, in milliseconds, for the SASL exchange on a new
+  # connection (defaults to `:request_timeout`).
+  auth_timeout: 15_000
 ```
 
 ### SSL/TLS Configuration

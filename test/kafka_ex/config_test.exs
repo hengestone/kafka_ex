@@ -66,6 +66,41 @@ defmodule KafkaEx.ConfigTest do
     end
   end
 
+  describe "auth_timeout/0" do
+    setup do
+      on_exit(fn -> Application.delete_env(:kafka_ex, :auth_timeout) end)
+      :ok
+    end
+
+    test "defaults to request_timeout/0 when :auth_timeout is not set" do
+      Application.delete_env(:kafka_ex, :auth_timeout)
+      Application.put_env(:kafka_ex, :request_timeout, 12_345)
+
+      assert Config.auth_timeout() == 12_345
+    end
+
+    test "defaults to 15_000 when neither key is set" do
+      Application.delete_env(:kafka_ex, :auth_timeout)
+      Application.delete_env(:kafka_ex, :request_timeout)
+      Application.delete_env(:kafka_ex, :sync_timeout)
+
+      assert Config.auth_timeout() == 15_000
+    end
+
+    test "uses :auth_timeout when set, independently of :request_timeout" do
+      Application.put_env(:kafka_ex, :request_timeout, 12_345)
+      Application.put_env(:kafka_ex, :auth_timeout, 2_000)
+
+      assert Config.auth_timeout() == 2_000
+    end
+
+    test "accepts :infinity to disable the bound" do
+      Application.put_env(:kafka_ex, :auth_timeout, :infinity)
+
+      assert Config.auth_timeout() == :infinity
+    end
+  end
+
   describe "warn_deprecated_timeout_config/0" do
     import ExUnit.CaptureLog
 
