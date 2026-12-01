@@ -13,6 +13,16 @@ defmodule KafkaEx.Auth.SASL do
   The `authenticate/2` function is called by `NetworkClient` immediately
   after socket creation when auth configuration is present.
 
+  ## Timeouts
+
+  The whole exchange is bounded by `KafkaEx.Config.auth_timeout/0` (default:
+  `:request_timeout`, 15s): every `Socket.recv` waits at most for the time
+  left before that deadline. Without it a broker that accepts the connection
+  but never answers (stalled STS/IdP, auth proxy, half-open connection) would
+  block the caller forever — `KafkaEx.Client.init/1` included. On expiry the
+  exchange returns `{:error, :timeout}`, i.e. the same atom `Socket.recv`
+  returns, so the client's transient-error retry path handles it unchanged.
+
   ## Version Compatibility
 
     * Kafka 0.9.x - Skips API versions call (not supported)
@@ -56,13 +66,28 @@ defmodule KafkaEx.Auth.SASL do
 
   @spec authenticate(Socket.t(), Config.t()) :: :ok | {:error, term()}
   def authenticate(socket, %Config{} = creds) do
+    authenticate(socket, creds, KafkaEx.Config.auth_timeout())
+  end
+
+  @doc """
+  Same as `authenticate/2` but with an explicit overall deadline.
+
+  `timeout` (ms) bounds the complete exchange — ApiVersions, SaslHandshake and
+  every SaslAuthenticate round trip — not each round trip individually.
+  `:infinity` disables the bound.
+  """
+  @spec authenticate(Socket.t(), Config.t(), timeout()) :: :ok | {:error, term()}
+  def authenticate(socket, %Config{} = creds, timeout) do
+    deadline = deadline(timeout)
+
     with {:ok, mech_mod} <- get_mechanism_module(creds),
-         api_versions <- fetch_api_versions_if_needed(socket),
+         {:ok, api_versions} <- fetch_api_versions(socket, deadline),
          handshake_v <- CodecBinary.pick_handshake_version(api_versions),
          # v2 flexible headers support is limited, better play safe now
          auth_v <- api_versions |> CodecBinary.pick_authenticate_version() |> min(1),
-         :ok <- perform_handshake(socket, mech_mod, handshake_v, creds),
-         :ok <- mech_mod.authenticate(creds, fn bytes -> send_authenticate(socket, bytes, auth_v) end) do
+         :ok <- perform_handshake(socket, mech_mod, handshake_v, creds, deadline),
+         :ok <-
+           mech_mod.authenticate(creds, fn bytes -> send_authenticate(socket, bytes, auth_v, deadline) end) do
       Logger.debug("SASL authentication successful")
       :ok
     else
@@ -74,14 +99,17 @@ defmodule KafkaEx.Auth.SASL do
 
   # -------- Internals --------
 
-  defp fetch_api_versions_if_needed(socket) do
+  defp fetch_api_versions(socket, deadline) do
     # With Kayrock-based client, always fetch API versions (Kafka 0.10.0+)
     corr = next_correlation_id()
     req = CodecBinary.api_versions_request(corr, 0)
 
-    case send_and_receive(socket, req) do
-      {:ok, resp} -> CodecBinary.parse_api_versions_response(resp, corr)
-      {:error, _} -> %{}
+    case send_and_receive(socket, req, deadline) do
+      # Parsing errors keep falling back to the v0 protocol versions (the
+      # broker may not implement ApiVersions); only a transport failure
+      # (timeout, closed socket) aborts the exchange.
+      {:ok, resp} -> {:ok, CodecBinary.parse_api_versions_response(resp, corr)}
+      {:error, _} = error -> error
     end
   end
 
@@ -92,35 +120,62 @@ defmodule KafkaEx.Auth.SASL do
     end
   end
 
-  defp perform_handshake(socket, mech_mod, version, %Config{} = creds) do
+  defp perform_handshake(socket, mech_mod, version, %Config{} = creds, deadline) do
     mech = mech_mod.mechanism_name(creds)
     corr = next_correlation_id()
     req = CodecBinary.handshake_request(mech, corr, version)
 
-    with {:ok, resp} <- send_and_receive(socket, req) do
+    with {:ok, resp} <- send_and_receive(socket, req, deadline) do
       CodecBinary.parse_handshake_response(resp, corr, mech, version)
     end
   end
 
-  defp send_and_receive(socket, data) do
-    with :ok <- Socket.send(socket, data),
-         {:ok, payload} <- Socket.recv(socket, 0) do
-      {:ok, payload}
-    else
-      error -> error
+  defp send_and_receive(socket, data, deadline) do
+    case remaining(deadline) do
+      0 ->
+        # Deadline already spent: don't put another request on the wire.
+        {:error, :timeout}
+
+      timeout ->
+        with :ok <- Socket.send(socket, data),
+             {:ok, payload} <- Socket.recv(socket, 0, timeout) do
+          {:ok, payload}
+        end
     end
   end
 
-  defp send_authenticate(socket, auth_bytes, version) do
+  defp send_authenticate(socket, auth_bytes, version, deadline) do
     corr = next_correlation_id()
     req = CodecBinary.authenticate_request(auth_bytes, corr, version)
 
-    with {:ok, resp} <- send_and_receive(socket, req) do
+    with {:ok, resp} <- send_and_receive(socket, req, deadline) do
       CodecBinary.parse_authenticate_response(resp, corr, version)
     end
   end
 
   defp next_correlation_id do
     :erlang.unique_integer([:positive, :monotonic]) &&& @max_corr
+  end
+
+  # Absolute deadline in monotonic milliseconds, so the budget is shared by all
+  # round trips of the exchange.
+
+  defp deadline(:infinity), do: :infinity
+
+  defp deadline(timeout) when is_integer(timeout) and timeout >= 0 do
+    System.monotonic_time(:millisecond) + timeout
+  end
+
+  defp deadline(other) do
+    raise ArgumentError, "expected a non-negative timeout in ms or :infinity, got: #{inspect(other)}"
+  end
+
+  defp remaining(:infinity), do: :infinity
+
+  defp remaining(deadline) do
+    case deadline - System.monotonic_time(:millisecond) do
+      left when left > 0 -> left
+      _ -> 0
+    end
   end
 end

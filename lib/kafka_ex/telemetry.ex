@@ -82,6 +82,19 @@ defmodule KafkaEx.Telemetry do
     * Measurements: `%{duration: integer()}`
     * Metadata: Start metadata plus `%{kind: atom(), reason: term(), stacktrace: list()}`
 
+  * `[:kafka_ex, :auth, :token, :start]` - Emitted when OAUTHBEARER calls its `token_provider`,
+    inside the `[:kafka_ex, :auth]` span
+    * Measurements: `%{system_time: integer()}`
+    * Metadata: `%{mechanism: "OAUTHBEARER"}`
+
+  * `[:kafka_ex, :auth, :token, :stop]` - Emitted when the `token_provider` returns
+    * Measurements: `%{duration: integer()}`
+    * Metadata: Same as start event plus `%{result: :ok | :error, error: term()}` (never the token)
+
+  * `[:kafka_ex, :auth, :token, :exception]` - Emitted when the `token_provider` raises
+    * Measurements: `%{duration: integer()}`
+    * Metadata: Start metadata plus `%{kind: atom(), reason: term(), stacktrace: list()}`
+
   ### Produce Events
 
   * `[:kafka_ex, :produce, :start]` - Emitted when a produce operation begins
@@ -131,6 +144,28 @@ defmodule KafkaEx.Telemetry do
   * `[:kafka_ex, :consumer, :commit, :exception]` - Emitted when an offset commit fails
     * Measurements: `%{duration: integer()}`
     * Metadata: Start metadata plus `%{kind: atom(), reason: term(), stacktrace: list()}`
+
+  * `[:kafka_ex, :consumer, :client_start, :start]` - Emitted when a GenConsumer starts its own
+    client (not emitted when a shared `:client` is given). The span covers the connections to
+    the bootstrap brokers, SASL and the first metadata request.
+    * Measurements: `%{system_time: integer()}`
+    * Metadata: `%{group_id: binary(), topic: binary(), partition: non_neg_integer()}`
+
+  * `[:kafka_ex, :consumer, :client_start, :stop]` - Emitted when the client has started or failed
+    * Measurements: `%{duration: integer()}`
+    * Metadata: Same as start event plus `%{result: :ok | :error, error: term()}`
+
+  * `[:kafka_ex, :consumer, :client_start, :exception]` - Emitted when the client start raises
+    * Measurements: `%{duration: integer()}`
+    * Metadata: Start metadata plus `%{kind: atom(), reason: term(), stacktrace: list()}`
+
+  * `[:kafka_ex, :consumer, :partition_ready]` - Emitted once per GenConsumer when its committed
+    offset is loaded and it starts to fetch. Use it to find where a hand-over spends its time.
+    * Measurements: `%{duration: integer(), client_start: integer(), offset_fetch_attempts: pos_integer()}`
+      * `duration` - native time units from `init/1` to the loaded offset
+      * `client_start` - native time units of the client start (`0` with a shared `:client`)
+      * `offset_fetch_attempts` - OffsetFetch attempts, more than 1 after `:stale_member_epoch`
+    * Metadata: `%{group_id: binary(), topic: binary(), partition: non_neg_integer()}`
 
   ### Consumer Group Events
 
@@ -329,6 +364,9 @@ defmodule KafkaEx.Telemetry do
   @auth_start [:kafka_ex, :auth, :start]
   @auth_stop [:kafka_ex, :auth, :stop]
   @auth_exception [:kafka_ex, :auth, :exception]
+  @auth_token_start [:kafka_ex, :auth, :token, :start]
+  @auth_token_stop [:kafka_ex, :auth, :token, :stop]
+  @auth_token_exception [:kafka_ex, :auth, :token, :exception]
 
   @produce_start [:kafka_ex, :produce, :start]
   @produce_stop [:kafka_ex, :produce, :stop]
@@ -341,6 +379,11 @@ defmodule KafkaEx.Telemetry do
   @consumer_commit_start [:kafka_ex, :consumer, :commit, :start]
   @consumer_commit_stop [:kafka_ex, :consumer, :commit, :stop]
   @consumer_commit_exception [:kafka_ex, :consumer, :commit, :exception]
+
+  @consumer_client_start_start [:kafka_ex, :consumer, :client_start, :start]
+  @consumer_client_start_stop [:kafka_ex, :consumer, :client_start, :stop]
+  @consumer_client_start_exception [:kafka_ex, :consumer, :client_start, :exception]
+  @consumer_partition_ready [:kafka_ex, :consumer, :partition_ready]
 
   @consumer_join_start [:kafka_ex, :consumer, :join, :start]
   @consumer_join_stop [:kafka_ex, :consumer, :join, :stop]
@@ -384,7 +427,14 @@ defmodule KafkaEx.Telemetry do
 
   @request_events [@request_start, @request_stop, @request_exception]
   @connection_events [@connection_start, @connection_stop, @connection_exception, @connection_close]
-  @auth_events [@auth_start, @auth_stop, @auth_exception]
+  @auth_events [
+    @auth_start,
+    @auth_stop,
+    @auth_exception,
+    @auth_token_start,
+    @auth_token_stop,
+    @auth_token_exception
+  ]
   @produce_events [@produce_start, @produce_stop, @produce_exception]
   @fetch_events [@fetch_start, @fetch_stop, @fetch_exception]
   @consumer_commit_events [@consumer_commit_start, @consumer_commit_stop, @consumer_commit_exception]
@@ -416,7 +466,14 @@ defmodule KafkaEx.Telemetry do
                              @consumer_partition_stopped
                            ]
   @consumer_process_events [@consumer_process_start, @consumer_process_stop, @consumer_process_exception]
-  @consumer_events @consumer_commit_events ++ @consumer_group_events ++ @consumer_process_events
+  @consumer_start_events [
+    @consumer_client_start_start,
+    @consumer_client_start_stop,
+    @consumer_client_start_exception,
+    @consumer_partition_ready
+  ]
+  @consumer_events @consumer_commit_events ++
+                     @consumer_group_events ++ @consumer_process_events ++ @consumer_start_events
   @metadata_events [@metadata_update_start, @metadata_update_stop, @metadata_update_exception]
 
   @doc """
@@ -855,6 +912,24 @@ defmodule KafkaEx.Telemetry do
         error: error
       }
     )
+  end
+
+  @doc false
+  @spec partition_metadata(binary(), binary(), non_neg_integer()) :: map()
+  def partition_metadata(group_id, topic, partition) do
+    %{group_id: group_id, topic: topic, partition: partition}
+  end
+
+  @doc """
+  Emits `[:kafka_ex, :consumer, :partition_ready]`: a GenConsumer loaded its committed offset.
+  """
+  @spec emit_partition_ready(binary(), binary(), non_neg_integer(), %{
+          duration: integer(),
+          client_start: integer(),
+          offset_fetch_attempts: pos_integer()
+        }) :: :ok
+  def emit_partition_ready(group_id, topic, partition, measurements) do
+    :telemetry.execute(@consumer_partition_ready, measurements, partition_metadata(group_id, topic, partition))
   end
 
   @doc false

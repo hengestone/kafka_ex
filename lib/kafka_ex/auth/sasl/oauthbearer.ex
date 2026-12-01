@@ -34,6 +34,7 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
   @behaviour KafkaEx.Auth.Mechanism
 
   alias KafkaEx.Auth.Config
+  alias KafkaEx.Telemetry
 
   @kvsep <<0x01>>
 
@@ -59,14 +60,20 @@ defmodule KafkaEx.Auth.SASL.OAuthBearer do
   end
 
   defp fetch_token(%{token_provider: provider}) when is_function(provider, 0) do
+    Telemetry.span([:kafka_ex, :auth, :token], %{mechanism: "OAUTHBEARER"}, fn ->
+      {call_provider(provider), %{mechanism: "OAUTHBEARER"}}
+    end)
+  end
+
+  defp fetch_token(_), do: {:error, :missing_token_provider}
+
+  defp call_provider(provider) do
     case provider.() do
       {:ok, token} when is_binary(token) and byte_size(token) > 0 -> {:ok, token}
       {:ok, _} -> {:error, :invalid_token}
       {:error, _} = err -> err
     end
   end
-
-  defp fetch_token(_), do: {:error, :missing_token_provider}
 
   # RFC 7628 / KIP-255: "n,,\x01auth=Bearer <token>[\x01ext=val...]\x01\x01"
   defp build_initial_response(token, opts) do

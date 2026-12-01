@@ -45,6 +45,11 @@ config :kafka_ex,
   # JoinGroup/SyncGroup/Heartbeat derive their own deadlines (rebalance/session
   # window; heartbeat_interval). Was `:sync_timeout` (now a deprecated alias, removed in 2.0).
   request_timeout: 15000,
+  # Overall deadline (ms) for the SASL exchange on a new connection (ApiVersions,
+  # SaslHandshake and every SaslAuthenticate round trip). Bounds a broker that
+  # accepts the connection but never answers the auth exchange. Defaults to
+  # :request_timeout. `:infinity` restores the old unbounded behaviour.
+  # auth_timeout: 15000,
   # Supervision max_restarts - the maximum amount of restarts allowed in a time frame
   max_restarts: 10,
   # Supervision max_seconds -  the time frame in which :max_restarts applies
