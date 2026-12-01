@@ -145,31 +145,12 @@ defmodule KafkaEx.Client do
     end
   end
 
-  # Bootstrap connections are opened concurrently. Each one costs a TCP/TLS
-  # handshake (`:connect_timeout`) plus the SASL exchange (`:auth_timeout`), so
-  # connecting them one after the other made the client's start-up latency the
-  # *sum* of its brokers' — a three-broker cluster behind a stalled IdP took
-  # ~3 x (connect + auth) before `init/1` gave up. Nothing is sent over these
-  # sockets until they are all open, so the only observable difference is the
-  # wall-clock time; a per-broker failure is still reported exactly as before.
-  #
-  # Returns the broker map (keyed by node id, in configured order) and the
-  # ApiVersions the first successful SASL exchange negotiated (`nil` when there
-  # is no SASL, or when the answer could not be parsed).
+  # Returns {brokers_by_node_id, first negotiated ApiVersions}; the sockets open concurrently.
   defp connect_brokers(state) do
     uris = Enum.with_index(state.bootstrap_uris)
     owner = self()
 
-    results =
-      uris
-      |> Task.async_stream(
-        fn {{host, port}, _ix} -> open_broker(state, host, port, owner) end,
-        max_concurrency: max(length(uris), 1),
-        ordered: true,
-        timeout: connect_deadline(),
-        on_timeout: :kill_task
-      )
-      |> Enum.to_list()
+    results = async_connect(uris, state, owner)
 
     uris
     |> Enum.zip(results)
@@ -178,8 +159,7 @@ defmodule KafkaEx.Client do
         {Map.put(brokers, ix + 1, broker), acc || non_empty_api_versions(api_versions)}
 
       {{{_host, _port}, _ix}, {:exit, {exception, stacktrace}}}, {_brokers, _acc} when is_exception(exception) ->
-        # Sockets opened by the other tasks are owned by this process now, so
-        # they have to be closed explicitly before init crashes.
+        # These sockets are owned by this process now; close them before init crashes.
         Enum.each(results, fn
           {:ok, {%Broker{} = broker, _api_versions}} ->
             NetworkClient.close_socket(broker, broker.socket, :init_error)
@@ -196,6 +176,28 @@ defmodule KafkaEx.Client do
     end)
   end
 
+  # Connects run unlinked: a crashed task must reach connect_brokers/1 as a value, not a kill.
+  defp async_connect(uris, state, owner) do
+    {:ok, supervisor} = Task.Supervisor.start_link()
+
+    try do
+      # The stream drains every task, so this only stops the supervisor.
+      Enum.to_list(
+        Task.Supervisor.async_stream_nolink(
+          supervisor,
+          uris,
+          fn {{host, port}, _ix} -> open_broker(state, host, port, owner) end,
+          max_concurrency: max(length(uris), 1),
+          ordered: true,
+          timeout: connect_deadline(),
+          on_timeout: :kill_task
+        )
+      )
+    after
+      Supervisor.stop(supervisor, :normal)
+    end
+  end
+
   defp open_broker(state, host, port, owner) do
     {socket, info} = NetworkClient.create_socket_with_info(host, port, state.ssl_options, state.use_ssl, state.auth)
 
@@ -203,10 +205,7 @@ defmodule KafkaEx.Client do
     {broker, Map.get(info, :api_versions)}
   end
 
-  # A socket belongs to the process that opened it and is closed when that
-  # process exits, so this Task has to hand it over before it returns. The swap
-  # happens in passive mode: that is what `:gen_tcp`/`:ssl` document, and it
-  # keeps a message that arrives mid-handover out of the dying task's mailbox.
+  # A socket dies with the process that opened it, so the task hands it over while passive.
   defp hand_over_socket(nil, _owner, _host, _port), do: nil
 
   defp hand_over_socket(socket, owner, host, port) do
@@ -222,15 +221,13 @@ defmodule KafkaEx.Client do
     end
   end
 
-  # A connect attempt costs at most `:connect_timeout` (TCP/TLS) plus
-  # `:auth_timeout` (SASL); the extra second is scheduling slack.
+  # A connect costs at most `:connect_timeout` plus `:auth_timeout`; the extra second is slack.
   defp connect_deadline do
     with connect_timeout when is_integer(connect_timeout) <- Config.connect_timeout(),
          auth_timeout when is_integer(auth_timeout) <- Config.auth_timeout() do
       connect_timeout + auth_timeout + 1_000
     else
-      # `:infinity` (or a value that is not a timeout): let the attempt bound
-      # itself rather than cutting it short.
+      # `:infinity` (or a non-timeout value): let the attempt bound itself.
       _other -> :infinity
     end
   end
@@ -240,10 +237,7 @@ defmodule KafkaEx.Client do
 
   defp non_empty_api_versions(_api_versions), do: nil
 
-  # ApiVersions is normally negotiated by asking the first available broker for
-  # it. An authenticated connection has already asked: SASL needs the limits to
-  # pick its handshake/authenticate versions. Reuse that answer instead of
-  # paying a second round trip — and a second retry budget — on every connect.
+  # Reuse the ApiVersions SASL already negotiated instead of paying a second round trip.
   defp negotiate_api_versions!(state, api_versions) when is_map(api_versions) and map_size(api_versions) > 0 do
     Logger.debug("Reusing the ApiVersions negotiated during SASL authentication")
     State.ingest_api_versions(state, api_versions)

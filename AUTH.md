@@ -194,9 +194,15 @@ cache:
 - drops an entry `expires_in_ms` before it actually expires (10% of the
   lifetime, at most 30 seconds),
 - lets one caller fetch while the others wait (bounded by
-  `KafkaEx.Config.auth_timeout/0`, then `{:error, :timeout}`),
-- drops the token when a broker rejects it (`{:auth_failed, ...}`), so a revoked
-  token costs one failed connect rather than poisoning every reconnect,
+  `KafkaEx.Config.auth_timeout/0`, then `{:error, :timeout}`), and reports a
+  failed fetch to the callers that were waiting on it instead of letting each of
+  them call the provider in turn,
+- drops the token a broker rejected (`{:auth_failed, ...}`) — only that token,
+  so a replacement another connection fetched in the meantime keeps serving the
+  retries — so a revoked token costs one failed connect rather than poisoning
+  every reconnect,
+- keeps the config out of its table: entries are keyed by a SHA-256 digest, so
+  credentials in `mechanism_opts` are never stored,
 - can be turned off with `config :kafka_ex, oauth_token_cache: false`.
 
 Providers that return the two-element `{:ok, token}` keep the old behaviour: the

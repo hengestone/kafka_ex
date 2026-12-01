@@ -1,6 +1,5 @@
 defmodule KafkaEx.Auth.TokenCacheTest do
-  # NOT async: the cache is a global ETS table and some tests mutate the global
-  # :kafka_ex env (:auth_timeout, :oauth_token_cache).
+  # NOT async: global ETS table, and some tests mutate :auth_timeout/:oauth_token_cache.
   use ExUnit.Case, async: false
 
   alias KafkaEx.Auth.Config
@@ -58,14 +57,56 @@ defmodule KafkaEx.Auth.TokenCacheTest do
       assert counter_value(counter) == 2
     end
 
+    test "shares a failed fill with the connections that waited for it" do
+      counter = counter()
+      test_pid = self()
+
+      config =
+        oauthbearer(fn ->
+          # Hold the fill open until every waiter is queued behind it.
+          send(test_pid, {:filling, self()})
+
+          receive do
+            :fail -> counted(counter, {:error, :idp_unavailable})
+          after
+            5_000 -> {:error, :filler_stuck}
+          end
+        end)
+
+      filler = Task.async(fn -> TokenCache.fetch(config, provider(config)) end)
+      assert_receive {:filling, filler_pid}, 1_000
+
+      waiters = for _ <- 1..3, do: Task.async(fn -> TokenCache.fetch(config, provider(config)) end)
+      Process.sleep(100)
+      send(filler_pid, :fail)
+
+      assert {:error, :idp_unavailable} = Task.await(filler, 2_000)
+
+      # The waiters report the failure instead of calling the provider again, one after the other.
+      assert Enum.map(waiters, &Task.await(&1, 2_000)) ==
+               List.duplicate({:error, :idp_unavailable}, 3)
+
+      assert counter_value(counter) == 1
+    end
+
+    test "a new attempt after a failed fill calls the provider again" do
+      counter = counter()
+      config = oauthbearer(fn -> counted(counter, {:error, :idp_unavailable}) end)
+
+      assert {:error, :idp_unavailable} = TokenCache.fetch(config, provider(config))
+      assert {:error, :idp_unavailable} = TokenCache.fetch(config, provider(config))
+
+      # The shared failure must not turn into a cooldown for whoever tries next.
+      assert counter_value(counter) == 2
+    end
+
     test "shares one entry between brokers of a cluster" do
       counter = counter()
       config = oauthbearer(fn -> counted(counter, {:ok, "cluster-token", 60_000}) end)
 
       assert {:ok, "cluster-token"} = TokenCache.fetch(config, provider(config))
 
-      # NetworkClient adds the target broker before authenticating; that must not
-      # fork the cache entry.
+      # The per-broker options NetworkClient adds must not fork the cache entry.
       other_broker = %{
         config
         | mechanism_opts: Map.merge(config.mechanism_opts, %{broker_host: "broker-2", broker_port: 9093})
@@ -139,14 +180,12 @@ defmodule KafkaEx.Auth.TokenCacheTest do
       send(filler_pid, :release)
       assert {:ok, "slow-token"} = Task.await(filler, 2_000)
 
-      # The filler still published its token, so the next caller is served from
-      # the cache.
+      # The filler still published its token, so the next caller is served from the cache.
       assert {:ok, "slow-token"} = TokenCache.fetch(config, provider(config))
     end
 
     test "recovers when the process filling the cache is killed" do
-      # A killed filler cannot release its marker; without the owner liveness
-      # check the next caller would wait out its whole deadline.
+      # A killed filler cannot release its marker; the owner liveness check recovers from it.
       Application.put_env(:kafka_ex, :auth_timeout, 5_000)
       test_pid = self()
       calls = counter()
@@ -206,8 +245,8 @@ defmodule KafkaEx.Auth.TokenCacheTest do
     end
   end
 
-  describe "invalidate_on_rejection/2" do
-    test "drops the token when the broker rejected the exchange" do
+  describe "invalidate_token/2" do
+    test "drops the token the broker rejected" do
       counter = counter()
       config = oauthbearer(fn -> counted(counter, {:ok, "rejected-token", 60_000}) end)
 
@@ -218,29 +257,56 @@ defmodule KafkaEx.Auth.TokenCacheTest do
         | mechanism_opts: Map.merge(config.mechanism_opts, %{broker_host: "broker-1", broker_port: 9092})
       }
 
-      assert :ok = TokenCache.invalidate_on_rejection(enriched, {:auth_failed, :sasl_authentication_failed})
+      assert :ok = TokenCache.invalidate_token(enriched, "rejected-token")
 
       assert {:ok, "rejected-token"} = TokenCache.fetch(config, provider(config))
       assert counter_value(counter) == 2
     end
 
-    test "keeps the token for failures that a new token cannot fix" do
+    test "keeps a replacement another connection already fetched" do
       counter = counter()
-      config = oauthbearer(fn -> counted(counter, {:ok, "good-token", 60_000}) end)
+      config = oauthbearer(fn -> counted(counter, {:ok, "fresh-token", 60_000}) end)
 
-      assert {:ok, "good-token"} = TokenCache.fetch(config, provider(config))
+      assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider(config))
 
-      assert :ok = TokenCache.invalidate_on_rejection(config, :timeout)
-      assert :ok = TokenCache.invalidate_on_rejection(nil, {:auth_failed, :sasl_authentication_failed})
+      # A second broker rejects the revoked token after a replacement is already cached.
+      assert :ok = TokenCache.invalidate_token(config, "revoked-token")
 
-      assert {:ok, "good-token"} = TokenCache.fetch(config, provider(config))
+      assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider(config))
       assert counter_value(counter) == 1
+    end
+
+    test "is a no-op when nothing is cached" do
+      config = oauthbearer(fn -> {:ok, "token", 60_000} end)
+
+      assert :ok = TokenCache.invalidate_token(config, "token")
     end
 
     test "ignores mechanisms that do not cache tokens" do
       config = Config.new(%{mechanism: :plain, username: "user", password: "pass"})
 
-      assert :ok = TokenCache.invalidate_on_rejection(config, {:auth_failed, :sasl_authentication_failed})
+      assert :ok = TokenCache.invalidate_token(config, "token")
+    end
+  end
+
+  describe "cache key" do
+    test "stores a digest of the config, never the config itself" do
+      config =
+        Config.new(%{
+          mechanism: :oauthbearer,
+          mechanism_opts: %{
+            token_provider: fn -> {:ok, "digest-token", 60_000} end,
+            client_secret: "super-secret-client-secret"
+          }
+        })
+
+      assert {:ok, "digest-token"} = TokenCache.fetch(config, provider(config))
+
+      # The table is readable from every process, so no credential may appear in it.
+      dumped = :ets.tab2list(TokenCache) |> :erlang.term_to_binary()
+      assert dumped =~ "digest-token"
+      refute dumped =~ "super-secret-client-secret"
+      refute dumped =~ "token_provider"
     end
   end
 

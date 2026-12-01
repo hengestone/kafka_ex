@@ -3,6 +3,7 @@ defmodule KafkaEx.Auth.SASL.OAuthBearerTest do
 
   alias KafkaEx.Auth.SASL.OAuthBearer
   alias KafkaEx.Auth.Config
+  alias KafkaEx.Auth.TokenCache
 
   describe "mechanism_name/1" do
     test "returns OAUTHBEARER" do
@@ -188,6 +189,71 @@ defmodule KafkaEx.Auth.SASL.OAuthBearerTest do
       send_fun = fn _msg -> {:error, :connection_closed} end
 
       assert {:error, :connection_closed} = OAuthBearer.authenticate(config, send_fun)
+    end
+  end
+
+  describe "rejected tokens" do
+    test "drops the token the broker rejected so the retry fetches a new one" do
+      counter = :counters.new(1, [:atomics])
+
+      config =
+        Config.new(%{
+          mechanism: :oauthbearer,
+          mechanism_opts: %{
+            token_provider: fn ->
+              :counters.add(counter, 1, 1)
+              {:ok, "revoked-token", 60_000}
+            end
+          }
+        })
+
+      provider = config.mechanism_opts.token_provider
+      challenge = ~s({"status":"invalid_token"})
+
+      assert {:ok, "revoked-token"} = TokenCache.fetch(config, provider)
+
+      send_fun = fn
+        <<0x01>> -> {:ok, nil}
+        _initial_response -> {:ok, challenge}
+      end
+
+      assert {:error, {:auth_failed, :token_rejected, ^challenge}} =
+               OAuthBearer.authenticate(config, send_fun)
+
+      # The cache no longer answers, so the next connect asks the provider.
+      assert {:ok, "revoked-token"} = TokenCache.fetch(config, provider)
+      assert :counters.get(counter, 1) == 2
+    end
+
+    test "keeps a replacement another connection cached before the rejection" do
+      counter = :counters.new(1, [:atomics])
+
+      config =
+        Config.new(%{
+          mechanism: :oauthbearer,
+          mechanism_opts: %{
+            token_provider: fn ->
+              :counters.add(counter, 1, 1)
+
+              if :counters.get(counter, 1) == 1,
+                do: {:ok, "revoked-token", 60_000},
+                else: {:ok, "fresh-token", 60_000}
+            end
+          }
+        })
+
+      provider = config.mechanism_opts.token_provider
+
+      assert {:ok, "revoked-token"} = TokenCache.fetch(config, provider)
+
+      # Another connection already replaced the revoked token.
+      assert :ok = TokenCache.invalidate(config)
+      assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider)
+
+      # A broker rejecting the revoked token only now must not discard the replacement.
+      assert :ok = TokenCache.invalidate_token(config, "revoked-token")
+      assert {:ok, "fresh-token"} = TokenCache.fetch(config, provider)
+      assert :counters.get(counter, 1) == 2
     end
   end
 end

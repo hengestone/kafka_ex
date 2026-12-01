@@ -9,9 +9,15 @@
   `expires_in_ms` minus a safety skew (10%, at most 30 s) and shares it between connections, so
   a client with N brokers costs one identity-provider round trip instead of N, and reconnects
   reuse the token while it is valid. A burst of concurrent misses is filled once (the others
-  wait, bounded by `:auth_timeout`, then `{:error, :timeout}`), and the cached token is dropped
-  when a broker rejects the exchange (`{:auth_failed, ...}`) so a revoked token costs one failed
-  connect instead of poisoning every reconnect. Providers that return `{:ok, token}` are not
+  wait, bounded by `:auth_timeout`, then `{:error, :timeout}`), a failed fill is reported to
+  those waiters instead of each of them calling the provider in turn, and when a broker rejects
+  the exchange (`{:auth_failed, ...}`) the rejected token is dropped from the cache — only that
+  token, so a replacement another connection already fetched keeps serving the retries and a
+  revoked token costs one failed connect instead of poisoning every reconnect. The table is
+  keyed by a SHA-256 digest of the auth config, so client credentials in `mechanism_opts` are
+  never stored in it (SEC-DAT-1.00), and expiries use the monotonic clock, so a system clock
+  adjustment cannot expire a token early or keep it too long. Providers that return
+  `{:ok, token}` are not
   cached (unchanged behaviour); `config :kafka_ex, oauth_token_cache: false` disables the cache.
   The cache process is started lazily under `KafkaEx.Supervisor` and falls back to calling the
   provider directly when the application is not running.
@@ -64,6 +70,15 @@
 
 ### Fixed
 
+* **A failed bootstrap connect took the client down with it.** `connect_brokers/1` ran the per-broker
+  connects in `Task.async_stream/3`, whose tasks are linked to the caller. A connect that _raised_
+  (a `token_provider` that raises, a compression backend that is miscompiled, an unexpected
+  `:ssl` error) killed `Client.init/1` before its `{:exit, {exception, stacktrace}}` clause could run,
+  so the failure surfaced as a raw exit instead of a clean `{:error, ...}`, and the sockets the other
+  tasks had already handed over were only closed as a side effect of the process dying. The connects
+  now run through `Task.Supervisor.async_stream_nolink/4`, so a crash arrives as a value that
+  `connect_brokers/1` handles and closes the already-opened sockets (verified by a new
+  `bootstrap_connect_test.exs` case that fails on the linked version).
 * **A `:sasl` config for `:oauthbearer` or `:msk_iam` was silently ignored.** `KafkaEx.Auth.Config.from_env/0`
   only built a config when `username` and `password` were binaries, but those two mechanisms deliberately
   carry their credentials in `mechanism_opts` (`token_provider`, `region`). Configuring OAUTHBEARER or
