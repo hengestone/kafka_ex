@@ -253,9 +253,12 @@ config :kafka_ex,
 
 **Token Provider Requirements:**
 - Must be 0-arity function
-- Must return `{:ok, token}` or `{:error, reason}`
+- Must return `{:ok, token}`, `{:ok, token, expires_in_ms}` or `{:error, reason}`
 - Token must be non-empty binary string
-- Called once per connection (implement caching if needed)
+- The three-element form is cached and shared by `KafkaEx.Auth.TokenCache`
+  (single flight, safety skew, dropped on `{:auth_failed, ...}`); the
+  two-element form is called once per connection, so cache it yourself
+- `config :kafka_ex, oauth_token_cache: false` disables the cache
 
 ### AWS MSK IAM
 

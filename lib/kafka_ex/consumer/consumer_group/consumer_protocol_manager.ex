@@ -240,6 +240,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     #     crashes: consecutive abnormal exits, started_at: monotonic ms,
     #     token: restart timer token | :due (timer fired while out of the
     #       target, restart when back) | nil, push_after: monotonic ms | nil}
+    # 40 fields is deliberate: this struct *is* the manager's coordination
+    # state, and splitting it would mean threading several structs through
+    # every clause. The check guards against accidentally wide structs.
+    # credo:disable-for-next-line Credo.Check.Warning.StructFieldAmount
     defstruct [
       :supervisor_pid,
       :client,

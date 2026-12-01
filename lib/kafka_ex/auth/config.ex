@@ -70,6 +70,12 @@ defmodule KafkaEx.Auth.Config do
           mechanism_opts: map()
         }
 
+  # Mechanisms that authenticate with a username/password pair. The others
+  # (`:oauthbearer`, `:msk_iam`) derive their credentials from
+  # `mechanism_opts`, so `from_env/0` must not demand a username/password for
+  # them.
+  @password_mechanisms [:plain, :scram]
+
   # ---- Public constructors ----
 
   @spec new(map()) :: t
@@ -84,6 +90,19 @@ defmodule KafkaEx.Auth.Config do
     end)
   end
 
+  @doc """
+  Reads the SASL config from the `:sasl` application env key.
+
+  Returns `nil` when `:sasl` is not configured. Otherwise the map (or keyword
+  list) is validated by `new/1`, which raises `ArgumentError` for an incomplete
+  config — a missing `token_provider` for `:oauthbearer`, a missing `region` for
+  `:msk_iam`, a reserved extension name, an unsupported mechanism, …
+
+  `:plain` and `:scram` are the exception: a config without a binary
+  `username`/`password` (for example one whose `System.get_env/1` call
+  returned `nil`) is ignored and `nil` is returned, keeping the historical
+  "no auth configured" behaviour for password mechanisms.
+  """
   @spec from_env() :: t | nil
   def from_env do
     check_legacy_keys!()
@@ -94,14 +113,22 @@ defmodule KafkaEx.Auth.Config do
 
       raw ->
         cfg = normalize_to_map(raw)
+        mechanism = cfg[:mechanism] || :plain
+        cfg = Map.put(cfg, :mechanism, mechanism)
 
-        if is_binary(cfg[:username]) and is_binary(cfg[:password]) do
-          new(Map.put(cfg, :mechanism, cfg[:mechanism] || :plain))
-        else
+        # `:oauthbearer` and `:msk_iam` carry their credentials in
+        # `mechanism_opts`, so requiring username/password here silently
+        # dropped valid OAuth/IAM configs and left the client connecting
+        # unauthenticated. Let `new/1` validate those by mechanism instead.
+        if mechanism in @password_mechanisms and not password_credentials?(cfg) do
           nil
+        else
+          new(cfg)
         end
     end
   end
+
+  defp password_credentials?(cfg), do: is_binary(cfg[:username]) and is_binary(cfg[:password])
 
   # kafka_ex 0.x supported top-level :sasl_username / :sasl_password /
   # :sasl_mechanism app-env keys. Those were removed in 1.0 in favour of

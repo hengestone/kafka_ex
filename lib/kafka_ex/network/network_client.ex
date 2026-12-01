@@ -8,15 +8,38 @@ defmodule KafkaEx.Network.NetworkClient do
   alias KafkaEx.Auth.Config, as: AuthConfig
   alias KafkaEx.Auth.SASL
   alias KafkaEx.Auth.SASL.VersionSupport
+  alias KafkaEx.Auth.TokenCache
   alias KafkaEx.Network.Socket
   alias KafkaEx.Telemetry
 
   @impl true
   def create_socket(host, port, ssl_options \\ [], use_ssl \\ false, auth_opts \\ nil) do
+    {socket, _info} = create_socket_with_info(host, port, ssl_options, use_ssl, auth_opts)
+    socket
+  end
+
+  @doc """
+  Same as `create_socket/5`, but also returns what the connection negotiation
+  learned — currently the ApiVersions the broker reported during SASL.
+
+  Returns `{socket, info}` where `info` is one of:
+
+    * `%{success: true, api_versions: map() | nil}` - the socket is ready.
+      `:api_versions` is the `%{api_key => {min_version, max_version}}` map SASL
+      negotiated (`nil` without SASL, `%{}` when the broker's answer could not be
+      parsed); it can be used to seed the client's version table instead of
+      sending a second ApiVersions request.
+    * `%{success: false, error: reason}` - `socket` is `nil`.
+  """
+  @spec create_socket_with_info(binary(), non_neg_integer(), KafkaEx.ssl_options(), boolean(), AuthConfig.t() | nil) ::
+          {Socket.t() | nil, map()}
+  @impl true
+  def create_socket_with_info(host, port, ssl_options \\ [], use_ssl \\ false, auth_opts \\ nil) do
     metadata = Telemetry.connection_metadata(host, port, use_ssl)
 
     Telemetry.span([:kafka_ex, :connection], metadata, fn ->
-      do_create_socket(host, port, ssl_options, use_ssl, auth_opts)
+      {socket, info} = do_create_socket(host, port, ssl_options, use_ssl, auth_opts)
+      {{socket, info}, Map.take(info, [:success, :error])}
     end)
   end
 
@@ -35,18 +58,20 @@ defmodule KafkaEx.Network.NetworkClient do
 
   defp finish_socket_setup(socket, auth_opts, host, port) do
     case do_authenticate_sasl(socket, auth_opts, host, port) do
-      :ok ->
+      {:ok, api_versions} ->
         :ok = Socket.setopts(socket, [:binary, {:packet, 4}, {:active, true}])
-        {socket, %{success: true}}
+        {socket, %{success: true, api_versions: api_versions}}
 
       {:error, reason} ->
         close_socket(%{host: host, port: port}, socket, :auth_error)
+        # A rejected token stays rejected: drop it so the retry can fetch a new one.
+        TokenCache.invalidate_on_rejection(auth_opts, reason)
         Logger.error("SASL authentication failed for #{inspect_broker(host, port)}}: #{inspect(reason)}")
         {nil, %{success: false, error: reason}}
     end
   end
 
-  defp do_authenticate_sasl(_socket, nil, _host, _port), do: :ok
+  defp do_authenticate_sasl(_socket, nil, _host, _port), do: {:ok, nil}
 
   defp do_authenticate_sasl(socket, %AuthConfig{} = cfg, host, port) do
     mechanism = get_mechanism_name(cfg)
@@ -181,9 +206,10 @@ defmodule KafkaEx.Network.NetworkClient do
   end
 
   defp maybe_authenticate_sasl(socket, %AuthConfig{} = cfg) do
-    case VersionSupport.validate_config(cfg, socket) do
-      :ok -> SASL.authenticate(socket, cfg)
-      {:error, reason} -> {:error, reason}
+    with :ok <- VersionSupport.validate_config(cfg, socket) do
+      # Returns the ApiVersions this exchange negotiated, see
+      # `create_socket_with_info/5`.
+      SASL.authenticate_with_api_versions(socket, cfg)
     end
   end
 

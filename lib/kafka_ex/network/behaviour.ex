@@ -30,6 +30,20 @@ defmodule KafkaEx.Network.Behaviour do
               kafka_ex_socket | nil
 
   @doc """
+  Same as `create_socket/5`, but also returns what the connection negotiation
+  learned — see `KafkaEx.Network.NetworkClient.create_socket_with_info/5`.
+  """
+  @callback create_socket_with_info(
+              host,
+              host_port,
+              KafkaEx.ssl_options(),
+              use_ssl,
+              auth :: KafkaEx.Auth.Config.t() | nil
+            ) :: {kafka_ex_socket | nil, map()}
+
+  @optional_callbacks create_socket_with_info: 5
+
+  @doc """
   Close socket, if socket is nil, do nothing.
   """
   @callback close_socket(kafka_ex_socket | nil) :: :ok

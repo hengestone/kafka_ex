@@ -592,6 +592,9 @@ defmodule KafkaEx.Consumer.GenConsumer do
       # is not, so no commit covers them.
       pending_records: [],
       load_offsets_stale_count: 0,
+      # Native monotonic time of init/1 and the client start duration, for :partition_ready.
+      started_at: nil,
+      client_start_duration: 0,
       # true only when we started the client — a caller-supplied (shared) :client must not be stopped.
       owns_client: false,
       fetch_error_count: 0,
@@ -625,6 +628,8 @@ defmodule KafkaEx.Consumer.GenConsumer do
             max_records: pos_integer() | nil,
             pending_records: [Record.t()],
             load_offsets_stale_count: non_neg_integer(),
+            started_at: integer() | nil,
+            client_start_duration: integer(),
             owns_client: boolean(),
             fetch_error_count: non_neg_integer(),
             fetch_unavailable_reported: boolean()
@@ -960,7 +965,8 @@ defmodule KafkaEx.Consumer.GenConsumer do
           max_records: Keyword.get(opts, :max_records),
           fetch_options: fetch_options,
           api_versions: api_versions,
-          group_manager_pid: group_manager_pid
+          group_manager_pid: group_manager_pid,
+          started_at: System.monotonic_time()
         }
 
         # The supervisor runs each child's init in turn, so connecting here would serialize every start.
@@ -972,10 +978,19 @@ defmodule KafkaEx.Consumer.GenConsumer do
   end
 
   def handle_continue({:start_client, opts}, %State{} = state) do
-    case resolve_client(opts, state.group, state.topic) do
+    client_start_at = System.monotonic_time()
+
+    case resolve_client(opts, state) do
       {:ok, client, owns_client} ->
         Process.flag(:trap_exit, true)
-        {:noreply, %State{state | client: client, owns_client: owns_client}, 0}
+
+        {:noreply,
+         %State{
+           state
+           | client: client,
+             owns_client: owns_client,
+             client_start_duration: System.monotonic_time() - client_start_at
+         }, 0}
 
       {:error, reason} ->
         Logger.warning(
@@ -988,7 +1003,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
   end
 
   # A caller-supplied (shared) :client is not owned, so it is never stopped here.
-  defp resolve_client(opts, group_name, topic) do
+  defp resolve_client(opts, %State{} = state) do
     case Keyword.get(opts, :client) do
       nil ->
         # Seed initial_topics so the client's first refresh is scoped to this
@@ -998,11 +1013,16 @@ defmodule KafkaEx.Consumer.GenConsumer do
           use_ssl: Keyword.get(opts, :use_ssl, Config.use_ssl()),
           ssl_options: Keyword.get(opts, :ssl_options, Config.ssl_options()),
           auth: Keyword.get(opts, :auth, Config.auth_config()),
-          consumer_group: group_name,
-          initial_topics: [topic]
+          consumer_group: state.group,
+          initial_topics: [state.topic]
         ]
 
-        start_owned_client(client_opts)
+        metadata = Telemetry.partition_metadata(state.group, state.topic, state.partition)
+
+        Telemetry.span([:kafka_ex, :consumer, :client_start], metadata, fn ->
+          result = start_owned_client(client_opts)
+          {result, Map.merge(metadata, client_start_result(result))}
+        end)
 
       client ->
         {:ok, client, false}
@@ -1016,6 +1036,9 @@ defmodule KafkaEx.Consumer.GenConsumer do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp client_start_result({:ok, _client, _owns_client}), do: %{result: :ok}
+  defp client_start_result({:error, reason}), do: %{result: :error, error: reason}
 
   def handle_call(:partition, _from, state) do
     {:reply, {state.topic, state.partition}, state, 0}
@@ -1731,6 +1754,8 @@ defmodule KafkaEx.Consumer.GenConsumer do
   defp load_offsets_cycle(%State{} = state) do
     case load_offsets(state) do
       %State{} = loaded ->
+        emit_partition_ready(loaded)
+
         {:noreply,
          %State{
            loaded
@@ -1792,6 +1817,16 @@ defmodule KafkaEx.Consumer.GenConsumer do
     }
 
     {:noreply, state, delay}
+  end
+
+  defp emit_partition_ready(%State{started_at: nil}), do: :ok
+
+  defp emit_partition_ready(%State{} = state) do
+    Telemetry.emit_partition_ready(state.group, state.topic, state.partition, %{
+      duration: System.monotonic_time() - state.started_at,
+      client_start: state.client_start_duration,
+      offset_fetch_attempts: state.load_offsets_stale_count + 1
+    })
   end
 
   defp stale_log_level(1), do: :warning

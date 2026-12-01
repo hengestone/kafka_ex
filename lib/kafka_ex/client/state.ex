@@ -102,12 +102,26 @@ defmodule KafkaEx.Client.State do
     ClusterMetadata.brokers(cluster_metadata)
   end
 
+  @doc """
+  Stores the API versions supported by the cluster's brokers.
+
+  Accepts either the parsed `KafkaEx.Messages.ApiVersions` response or the raw
+  `%{api_key => {min_version, max_version}}` map that
+  `KafkaEx.Auth.SASL` negotiates during authentication (which is already in the
+  shape kept here, plus `KafkaEx.Auth.SASL.CodecBinary` returns no throttle
+  time).
+  """
   def ingest_api_versions(%__MODULE__{} = state, %ApiVersions{api_versions: api_versions_map}) do
     api_versions =
       Enum.into(api_versions_map, %{}, fn {api_key, %{min_version: min_version, max_version: max_version}} ->
         {api_key, {min_version, max_version}}
       end)
 
+    %{state | api_versions: api_versions}
+  end
+
+  def ingest_api_versions(%__MODULE__{} = state, api_versions)
+      when is_map(api_versions) and not is_struct(api_versions) do
     %{state | api_versions: api_versions}
   end
 

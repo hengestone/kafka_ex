@@ -18,6 +18,7 @@ defmodule KafkaEx.Config do
         # Client settings
         client_id: "kafka_ex",
         request_timeout: 15000,  # per-attempt request socket-recv timeout (was :sync_timeout, now deprecated)
+        # auth_timeout: 15000,  # overall SASL exchange deadline (defaults to :request_timeout)
 
         # Consumer group (used for offset storage)
         default_consumer_group: "kafka_ex",
@@ -185,6 +186,50 @@ defmodule KafkaEx.Config do
     Application.get_env(:kafka_ex, :request_timeout) ||
       Application.get_env(:kafka_ex, :sync_timeout) ||
       @default_request_timeout
+  end
+
+  @doc """
+  Overall deadline (ms) for the SASL exchange on a new connection.
+
+  Bounds the `Socket.recv` calls in `KafkaEx.Auth.SASL` for the complete
+  handshake — ApiVersions, SaslHandshake and every SaslAuthenticate round trip
+  (SCRAM has two). Without a bound, a broker that accepts the TCP/TLS
+  connection but never answers the SASL exchange (a stalled STS/IdP, an auth
+  proxy in front of the broker, a half-open connection) blocks `create_socket`
+  forever, and with it `KafkaEx.Client.init/1`.
+
+  On expiry the exchange returns `{:error, :timeout}` and the socket is closed;
+  `:timeout` is classified as transient, so the client's normal reconnect and
+  request-retry paths take over.
+
+  Defaults to `request_timeout/0`. `:infinity` restores the old unbounded
+  behaviour.
+  """
+  @spec auth_timeout() :: pos_integer() | :infinity
+  def auth_timeout do
+    Application.get_env(:kafka_ex, :auth_timeout) || request_timeout()
+  end
+
+  @doc """
+  Whether OAUTHBEARER tokens may be cached and shared between connections.
+
+  Only providers that return a lifetime (`{:ok, token, expires_in_ms}`) are
+  cacheable in the first place; this switch disables the cache for all of them
+  (each connection then calls the provider itself). See
+  `KafkaEx.Auth.TokenCache`.
+
+  Defaults to `true`.
+  """
+  @spec oauth_token_cache?() :: boolean()
+  def oauth_token_cache? do
+    case Application.get_env(:kafka_ex, :oauth_token_cache, true) do
+      enabled when is_boolean(enabled) ->
+        enabled
+
+      other ->
+        raise ArgumentError,
+              ":oauth_token_cache must be a boolean, got: #{inspect(other)}"
+    end
   end
 
   @doc """

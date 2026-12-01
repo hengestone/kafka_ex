@@ -39,6 +39,76 @@ defmodule KafkaEx.Auth.ConfigTest do
     end
   end
 
+  describe "from_env/0 mechanism-aware validation" do
+    setup do
+      on_exit(fn -> Application.delete_env(:kafka_ex, :sasl) end)
+      :ok
+    end
+
+    test "builds an :oauthbearer config even though it has no username/password" do
+      provider = fn -> {:ok, "jwt"} end
+
+      Application.put_env(:kafka_ex, :sasl, %{
+        mechanism: :oauthbearer,
+        mechanism_opts: %{token_provider: provider}
+      })
+
+      cfg = Config.from_env()
+
+      assert %Config{mechanism: :oauthbearer, username: nil, password: nil} = cfg
+      assert cfg.mechanism_opts.token_provider == provider
+    end
+
+    test "accepts the keyword-list form for :oauthbearer" do
+      Application.put_env(:kafka_ex, :sasl,
+        mechanism: :oauthbearer,
+        mechanism_opts: [token_provider: fn -> {:ok, "jwt"} end]
+      )
+
+      assert %Config{mechanism: :oauthbearer} = Config.from_env()
+    end
+
+    test "raises for :oauthbearer without a token_provider" do
+      Application.put_env(:kafka_ex, :sasl, %{mechanism: :oauthbearer, mechanism_opts: %{}})
+
+      assert_raise ArgumentError, ~r/token_provider/, fn -> Config.from_env() end
+    end
+
+    test "builds an :msk_iam config from mechanism_opts.region" do
+      Application.put_env(:kafka_ex, :sasl, %{mechanism: :msk_iam, mechanism_opts: %{region: "us-east-1"}})
+
+      cfg = Config.from_env()
+
+      assert %Config{mechanism: :msk_iam, username: nil, password: nil} = cfg
+      assert cfg.mechanism_opts.region == "us-east-1"
+    end
+
+    test "raises for :msk_iam without a region" do
+      Application.put_env(:kafka_ex, :sasl, %{mechanism: :msk_iam, mechanism_opts: %{}})
+
+      assert_raise ArgumentError, ~r/region/, fn -> Config.from_env() end
+    end
+
+    test "still returns nil for :plain/:scram without a username/password pair" do
+      for mechanism <- [:plain, :scram] do
+        Application.put_env(:kafka_ex, :sasl, %{mechanism: mechanism, username: "u"})
+        assert is_nil(Config.from_env()), "expected nil for #{inspect(mechanism)}"
+      end
+    end
+
+    test "the :oauthbearer config reaches the worker options" do
+      provider = fn -> {:ok, "jwt"} end
+
+      Application.put_env(:kafka_ex, :sasl, %{
+        mechanism: :oauthbearer,
+        mechanism_opts: %{token_provider: provider}
+      })
+
+      assert {:ok, opts} = KafkaEx.build_worker_options([])
+      assert %Config{mechanism: :oauthbearer} = Keyword.fetch!(opts, :auth)
+    end
+  end
+
   describe "legacy SASL key detection" do
     test "raises when any :sasl_username / :sasl_password / :sasl_mechanism is set" do
       for legacy_key <- [:sasl_username, :sasl_password, :sasl_mechanism] do

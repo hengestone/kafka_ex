@@ -16,6 +16,39 @@ defmodule KafkaEx.Auth.SASL.OAuthBearerTest do
     end
   end
 
+  describe "token telemetry" do
+    setup do
+      test_pid = self()
+      id = "oauthbearer-token-#{inspect(make_ref())}"
+
+      # Tests run async: only forward events emitted by this test's process.
+      handler = fn event, measurements, metadata, _ ->
+        if self() == test_pid, do: send(test_pid, {:event, event, measurements, metadata})
+      end
+
+      :telemetry.attach_many(id, [[:kafka_ex, :auth, :token, :start], [:kafka_ex, :auth, :token, :stop]], handler, nil)
+      on_exit(fn -> :telemetry.detach(id) end)
+    end
+
+    test "wraps the token_provider call in a span without the token" do
+      config = Config.new(%{mechanism: :oauthbearer, mechanism_opts: %{token_provider: fn -> {:ok, "jwt"} end}})
+
+      assert :ok = OAuthBearer.authenticate(config, fn _msg -> {:ok, nil} end)
+
+      assert_receive {:event, [:kafka_ex, :auth, :token, :start], _, %{mechanism: "OAUTHBEARER"}}
+      assert_receive {:event, [:kafka_ex, :auth, :token, :stop], %{duration: _}, metadata}
+      assert Map.delete(metadata, :telemetry_span_context) == %{mechanism: "OAUTHBEARER", result: :ok}
+    end
+
+    test "reports a provider error on the stop event" do
+      config =
+        Config.new(%{mechanism: :oauthbearer, mechanism_opts: %{token_provider: fn -> {:error, :timeout} end}})
+
+      assert {:error, :timeout} = OAuthBearer.authenticate(config, fn _msg -> {:ok, nil} end)
+      assert_receive {:event, [:kafka_ex, :auth, :token, :stop], _, %{result: :error, error: :timeout}}
+    end
+  end
+
   describe "authenticate/2" do
     test "returns error when token_provider returns error" do
       config =

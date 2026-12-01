@@ -92,6 +92,54 @@ defmodule KafkaEx.Consumer.GenConsumerClientStartTest do
     assert Enum.max(starts) - Enum.min(starts) < @client_start_ms
   end
 
+  defp attach_events(events) do
+    test_pid = self()
+    id = "client-start-test-#{inspect(make_ref())}"
+    :telemetry.attach_many(id, events, fn event, m, md, _ -> send(test_pid, {:event, event, m, md}) end, nil)
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  test "emits the client start span and partition_ready with the client start time" do
+    stub_slow_client_start()
+
+    attach_events([
+      [:kafka_ex, :consumer, :client_start, :start],
+      [:kafka_ex, :consumer, :client_start, :stop],
+      [:kafka_ex, :consumer, :partition_ready]
+    ])
+
+    {:ok, pid} = GenServer.start(GenConsumer, {TestConsumer, "g", "t", 0, []})
+    metadata = %{group_id: "g", topic: "t", partition: 0}
+
+    assert_receive {:event, [:kafka_ex, :consumer, :client_start, :start], _, start_md}, 1_000
+    assert Map.take(start_md, [:group_id, :topic, :partition]) == metadata
+
+    assert_receive {:event, [:kafka_ex, :consumer, :client_start, :stop], %{duration: start_duration}, stop_md}, 1_000
+    assert %{result: :ok} = stop_md
+    assert System.convert_time_unit(start_duration, :native, :millisecond) >= @client_start_ms
+
+    assert_receive {:event, [:kafka_ex, :consumer, :partition_ready], ready, ^metadata}, 1_000
+    assert ready.offset_fetch_attempts == 1
+    # client_start is timed around the span, so it is at least the span duration.
+    assert ready.client_start >= start_duration
+    assert ready.duration >= ready.client_start
+
+    stop_safely(pid)
+  end
+
+  test "a failed client start emits the stop event with the error" do
+    stub(Client, :start_link, fn _opts, :no_name -> {:error, :econnrefused} end)
+    attach_events([[:kafka_ex, :consumer, :client_start, :stop]])
+
+    capture_log(fn ->
+      {:ok, pid} = GenServer.start(GenConsumer, {TestConsumer, "g", "t", 0, []})
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
+    end)
+
+    assert_receive {:event, _, _, %{result: :error, error: :econnrefused}}
+  end
+
   test "a failed client start stops the consumer with a reason the group manager restarts" do
     stub(Client, :start_link, fn _opts, :no_name -> {:error, :econnrefused} end)
 

@@ -165,6 +165,16 @@ defmodule KafkaEx.Client.StateTest do
 
       assert updated_state.api_versions == %{0 => {0, 8}}
     end
+
+    test "ingests the raw map negotiated during SASL authentication" do
+      state = %State{api_versions: %{0 => {0, 5}}}
+
+      # Same shape KafkaEx.Auth.SASL.CodecBinary.parse_api_versions_response/2
+      # produces, which KafkaEx.Client reuses instead of negotiating twice.
+      updated_state = State.ingest_api_versions(state, %{0 => {0, 9}, 3 => {0, 12}, 36 => {0, 1}})
+
+      assert updated_state.api_versions == %{0 => {0, 9}, 3 => {0, 12}, 36 => {0, 1}}
+    end
   end
 
   describe "max_supported_api_version/2" do
