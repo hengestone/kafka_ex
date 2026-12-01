@@ -178,35 +178,40 @@ defmodule KafkaEx.Auth.TokenCache do
 
   defp wait(config, provider, deadline) do
     case lookup(config) do
-      {:ok, token} ->
-        {:ok, token}
+      {:ok, token} -> {:ok, token}
+      :miss -> await_fill(config, provider, deadline)
+    end
+  end
 
-      :miss ->
-        cond do
-          not table?() ->
-            normalize(provider.())
+  defp await_fill(config, provider, deadline) do
+    cond do
+      not table?() ->
+        normalize(provider.())
 
-          not lock_held?(config) ->
-            # The filler finished without publishing a token (provider error):
-            # try again ourselves.
-            fill(config, provider, deadline)
+      not lock_held?(config) ->
+        # The filler finished without publishing a token (provider error):
+        # try again ourselves.
+        fill(config, provider, deadline)
 
-          abandoned_lock?(config) ->
-            # The filler died. Its marker would otherwise block every later
-            # fill, so drop it and take over.
-            safe_delete({:lock, key(config)})
-            fill(config, provider, deadline)
+      abandoned_lock?(config) ->
+        # The filler died. Its marker would otherwise block every later
+        # fill, so drop it and take over.
+        safe_delete({:lock, key(config)})
+        fill(config, provider, deadline)
 
-          true ->
-            case remaining(deadline) do
-              0 ->
-                {:error, :timeout}
+      true ->
+        poll(config, provider, deadline)
+    end
+  end
 
-              left ->
-                Process.sleep(wait_interval(left))
-                wait(config, provider, deadline)
-            end
-        end
+  defp poll(config, provider, deadline) do
+    case remaining(deadline) do
+      0 ->
+        {:error, :timeout}
+
+      left ->
+        Process.sleep(wait_interval(left))
+        wait(config, provider, deadline)
     end
   end
 

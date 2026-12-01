@@ -168,9 +168,8 @@ defmodule KafkaEx.Auth.SASL do
         {:error, :timeout}
 
       timeout ->
-        with :ok <- Socket.send(socket, data),
-             {:ok, payload} <- Socket.recv(socket, 0, timeout) do
-          {:ok, payload}
+        with :ok <- Socket.send(socket, data) do
+          Socket.recv(socket, 0, timeout)
         end
     end
   end
