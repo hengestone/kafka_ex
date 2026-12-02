@@ -41,6 +41,17 @@ defmodule KafkaEx.Auth.SASL.OAuthBearerTest do
       assert Map.delete(metadata, :telemetry_span_context) == %{mechanism: "OAUTHBEARER", result: :ok}
     end
 
+    test "reports result: :ok for a provider that returns a lifetime" do
+      token = "jwt-#{System.unique_integer([:positive])}"
+      provider = fn -> {:ok, token, 60_000} end
+      config = Config.new(%{mechanism: :oauthbearer, mechanism_opts: %{token_provider: provider}})
+
+      assert :ok = OAuthBearer.authenticate(config, fn _msg -> {:ok, nil} end)
+
+      assert_receive {:event, [:kafka_ex, :auth, :token, :stop], _, metadata}
+      assert Map.delete(metadata, :telemetry_span_context) == %{mechanism: "OAUTHBEARER", result: :ok}
+    end
+
     test "reports a provider error on the stop event" do
       config =
         Config.new(%{mechanism: :oauthbearer, mechanism_opts: %{token_provider: fn -> {:error, :timeout} end}})
