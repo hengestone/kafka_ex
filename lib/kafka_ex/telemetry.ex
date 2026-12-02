@@ -541,6 +541,7 @@ defmodule KafkaEx.Telemetry do
 
   defp add_result_to_metadata({{:ok, _}, _state}, metadata), do: Map.put(metadata, :result, :ok)
   defp add_result_to_metadata({:ok, _}, metadata), do: Map.put(metadata, :result, :ok)
+  defp add_result_to_metadata({:ok, _, _}, metadata), do: Map.put(metadata, :result, :ok)
   defp add_result_to_metadata(:ok, metadata), do: Map.put(metadata, :result, :ok)
 
   defp add_result_to_metadata({{:error, error}, _state}, metadata),
