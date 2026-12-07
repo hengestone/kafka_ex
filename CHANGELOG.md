@@ -4,6 +4,11 @@
 
 ### Added
 
+* **Fetch options from `handle_message_set/2`.** The callback may now return
+  `{:sync_commit | :async_commit, new_state, fetch_options}`. The options (`:max_bytes`,
+  `:max_wait_time`) are merged into the consumer's `:fetch_options` and apply from the next
+  fetch on, so a consumer can shrink or grow its fetch size per partition while it runs. The
+  two-element result is unchanged.
 * **OAUTHBEARER token cache.** A `token_provider` may now return
   `{:ok, token, expires_in_ms}`; `KafkaEx.Auth.TokenCache` then keeps the token for
   `expires_in_ms` minus a safety skew (10%, at most 30 s) and shares it between connections, so
