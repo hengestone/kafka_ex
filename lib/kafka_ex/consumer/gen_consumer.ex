@@ -443,10 +443,18 @@ defmodule KafkaEx.Consumer.GenConsumer do
   consumed until the message's offset is committed. `:sync_commit` should be
   used sparingly, since committing every message synchronously would impact a
   consumer's performance and could result in excessive network traffic.
+
+  Either return value may carry a third element, a keyword list of fetch
+  options (`:max_bytes`, `:max_wait_time`), for example
+  `{:sync_commit, new_state, max_bytes: 65_536}`. The options replace the
+  matching `:fetch_options` of this consumer from the next fetch on. Without
+  the third element the fetch options do not change.
   """
   @callback handle_message_set(message_set :: [Record.t()], state :: term) ::
               {:async_commit, new_state :: term}
               | {:sync_commit, new_state :: term}
+              | {:async_commit, new_state :: term, fetch_options :: Keyword.t()}
+              | {:sync_commit, new_state :: term, fetch_options :: Keyword.t()}
 
   @doc """
   Invoked by `KafkaEx.Consumer.GenConsumer.call/3`.
@@ -1376,9 +1384,9 @@ defmodule KafkaEx.Consumer.GenConsumer do
     metadata = Telemetry.consumer_process_metadata(group, topic, partition, consumer_module_name)
     start_measurements = %{message_count: message_count}
 
-    {sync_status, new_consumer_state} =
+    {sync_status, new_consumer_state, new_fetch_options} =
       :telemetry.span([:kafka_ex, :consumer, :process], Map.merge(metadata, start_measurements), fn ->
-        result = consumer_module.handle_message_set(message_set, consumer_state)
+        result = message_set_result(consumer_module.handle_message_set(message_set, consumer_state))
         {result, %{commit_mode: elem(result, 0)}}
       end)
 
@@ -1392,11 +1400,17 @@ defmodule KafkaEx.Consumer.GenConsumer do
       state
       | consumer_state: new_consumer_state,
         acked_offset: last_offset + 1,
-        current_offset: current_offset
+        current_offset: current_offset,
+        fetch_options: Keyword.merge(state.fetch_options, new_fetch_options)
     }
 
     handle_commit(sync_status, state_out)
   end
+
+  defp message_set_result({commit_mode, consumer_state}), do: {commit_mode, consumer_state, []}
+
+  defp message_set_result({commit_mode, consumer_state, fetch_options}) when is_list(fetch_options),
+    do: {commit_mode, consumer_state, fetch_options}
 
   defp handle_offset_out_of_range(
          %State{
